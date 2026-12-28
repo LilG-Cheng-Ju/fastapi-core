@@ -1,0 +1,50 @@
+# Architecture Decisions (`fastapi-core`)
+
+Concise Architecture Decision Records (ADRs) documenting the core design trade-offs in `fastapi-core`.
+
+## ADR-001: Native FastAPI Composition (No Custom Decorators)
+
+- **Status**: Accepted
+- **Context**: Core libraries often wrap FastAPI routes in custom decorators or subclass `FastAPI` to enforce auth, rate limiting, or headers. Those abstractions hide OpenAPI metadata, break `app.dependency_overrides`, complicate testing, and increase upgrade risk across FastAPI/Pydantic versions.
+- **Decision**: Expose only framework-native primitives: `Depends` factories (`rate_limit_by_ip`, `rate_limit_by_key`), pure ASGI middleware (`EdgeSecurityMiddleware`, `PublicOAuthCorsMiddleware`), and `APIRouter` factories (`create_oauth_routers`, `create_health_router`).
+- **Consequences**: Host applications retain full control over routing, OpenAPI generation, DI overrides (via `config_dependency`), and middleware ordering with minimal magic.
+
+## ADR-002: Self-Contained `oauth` Subpackage & Dynamic SQLAlchemy Model Factory
+
+- **Status**: Accepted
+- **Context**: Embedding an OAuth 2.1 Authorization Server directly into a host application's domain layer tightly couples protocol logic to a specific `DeclarativeBase`, user table, and config model, preventing reuse and complicating security review.
+- **Decision**: Keep `fastapi_core.oauth` strictly decoupled with zero imports from other `fastapi_core.*` subpackages (AST-verified in tests). Inject host dependencies via `OAuthWiring`, and bind the 5 OAuth tables dynamically onto the caller's `DeclarativeBase` via `create_oauth_models(base, *, user_fk="users.id")`.
+- **Consequences**: The OAuth engine works with any SQLAlchemy 2.0 async host schema and Alembic migration pipeline, can be audited as a single module tree, and never forces a global library metadata registry. Hosts must call `create_oauth_models` once per `DeclarativeBase`.
+
+## ADR-003: Fail-Closed Security Defaults
+
+- **Status**: Accepted
+- **Context**: Permissive development defaults frequently leak into production deployments when an operator omits an environment variable or skips optional wiring.
+- **Decision**: Make security-sensitive defaults fail closed:
+  - `OAuthSettings.frontend_base_url` defaults to `None` (returning `503` on `/oauth/authorize` rather than redirecting to a hard-coded localhost origin).
+  - All four `rate_limit_*` callbacks on `OAuthWiring` are required (no silent no-op defaults).
+  - `get_shared_http_client` defaults to `trust_env=False` so stray proxy/netrc environment variables cannot reroute outbound requests.
+  - `is_public_ip` unwraps IPv4-mapped IPv6, explicitly blocks NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`) prefixes, and requires `is_global` alongside standard non-routable exclusions (blocking CGNAT `100.64.0.0/10`).
+  - `extract_client_ip` defaults to `trusted_proxy_hops=0` and selects the rightmost trusted hop from `X-Forwarded-For` when proxies are configured.
+- **Consequences**: Local development requires explicit opt-in (e.g. setting `frontend_base_url` or `is_dev=True`), eliminating accidental production exposure.
+
+## ADR-004: SHA-256 Token Hashing & Atomic Single-Use Rotation / Consumption
+
+- **Status**: Accepted
+- **Context**: High-entropy opaque OAuth credentials (authorization codes, access tokens, refresh tokens, client secrets) are vulnerable to full compromise if stored in plaintext in database backups or read replicas. Replay attacks also threaten bearer/code exchanges.
+- **Decision**: Persist only SHA-256 hex digests plus a short non-secret display prefix (`token_prefix`), never plaintext credentials. Use slow password hashing only for human-chosen passwords — high-entropy CSPRNG tokens (`secrets.token_urlsafe(32)`) gain no brute-force benefit from slow KDFs while hurting token-endpoint latency. Mark auth requests and authorization codes single-use, rotate refresh tokens on every use, and immediately revoke the entire grant and all issued tokens upon code replay or rotated refresh-token reuse.
+- **Consequences**: Read-only database disclosure does not yield usable credentials, verification stays fast and constant-time-safe, and stolen refresh tokens or replayed codes fail loudly by invalidating the session grant.
+
+## ADR-005: Pure ASGI `EdgeSecurityMiddleware` Over `BaseHTTPMiddleware`
+
+- **Status**: Accepted
+- **Context**: Starlette's `BaseHTTPMiddleware` spawns an extra task group and buffers response bodies, which interferes with streaming/SSE responses, propagates exceptions inconsistently, and adds measurable per-request overhead.
+- **Decision**: Implement both `EdgeSecurityMiddleware` and `PublicOAuthCorsMiddleware` as pure ASGI callables operating directly on `(scope, receive, send)`. Track `response_started` so unhandled exceptions before headers are sent produce a masked `500` JSON body carrying `X-Request-ID` and security headers, while mid-stream exceptions are re-raised cleanly. Always reset `request_id_ctx` in `finally` and pass non-HTTP scopes straight through.
+- **Consequences**: Streaming and WebSocket scopes work with zero buffering overhead, correlation IDs never leak across tasks, and error responses retain edge security headers consistently.
+
+## ADR-006: Process-Local Bounded Resilience Primitives
+
+- **Status**: Accepted
+- **Context**: Requiring Redis or an external service mesh just to use a core FastAPI library introduces heavy operational coupling for small and medium deployments.
+- **Decision**: Ship bounded, zero-dependency in-process primitives: thread-safe (`threading.Lock`) `SlidingWindowRateLimiter` (capped at `max_keys=4096` with stale-then-oldest eviction) and `CircuitBreaker` (monotonic clock, single half-open probe, `abort_probe()` on cancellation). Expose clock injection and `reset_*()` helpers for deterministic testing.
+- **Consequences**: Deployments get immediate DoS/blast-radius protection and bounded memory with zero extra infrastructure. Multi-replica deployments requiring global rate quotas should layer edge/gateway or shared-store rate limiting alongside these primitives.
