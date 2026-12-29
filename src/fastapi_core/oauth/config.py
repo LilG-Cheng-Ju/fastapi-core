@@ -4,11 +4,12 @@ This module intentionally has zero imports from outside ``fastapi_core.oauth``
 so the OAuth 2.1 engine stays fully self-contained and reusable.
 """
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import dataclass
 
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from fastapi_core.oauth.models import OAuthModels
 
@@ -46,10 +47,23 @@ class OAuthPrincipal:
     is_admin: bool = False
 
 
-DbDependency = Callable[[], AsyncGenerator[AsyncSession, None]]
+DbSession = AsyncSession | Session
+DbDependency = (
+    Callable[[], AsyncGenerator[AsyncSession, None]]
+    | Callable[[], Generator[Session, None, None]]
+)
 SettingsDependency = Callable[..., OAuthSettings]
 PrincipalDependency = Callable[..., OAuthPrincipal | Awaitable[OAuthPrincipal]]
-PrincipalLookupFn = Callable[[AsyncSession, str], Awaitable[OAuthPrincipal | None]]
+PrincipalLookupFn = (
+    Callable[
+        [AsyncSession, str],
+        OAuthPrincipal | None | Awaitable[OAuthPrincipal | None],
+    ]
+    | Callable[
+        [Session, str],
+        OAuthPrincipal | None | Awaitable[OAuthPrincipal | None],
+    ]
+)
 OriginResolverFn = Callable[[Request, OAuthSettings], str]
 RateLimitDependency = Callable[..., None]
 

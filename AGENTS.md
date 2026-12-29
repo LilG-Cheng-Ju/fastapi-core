@@ -4,11 +4,11 @@ Repository guide for AI coding agents and human contributors working on `fastapi
 
 ## Overview
 
-`fastapi-core` (`v0.1.0`, MIT License, Python `>=3.11`) is a reusable, framework-native FastAPI core library distributed with a `src/` layout (`import fastapi_core`) and PEP 561 type information (`py.typed`).
+`fastapi-core` (`v0.2.0`, MIT License, Python `>=3.11`) is a reusable, framework-native FastAPI core library distributed with a `src/` layout (`import fastapi_core`) and PEP 561 type information (`py.typed`).
 
 It exposes four cohesive subpackages built strictly from native FastAPI primitives (`Depends` factories, pure ASGI middleware, and `APIRouter` factories) with zero custom route decorators:
 
-- `fastapi_core.oauth` — decoupled MCP OAuth 2.1 Authorization Server and dynamic SQLAlchemy model factory
+- `fastapi_core.oauth` — decoupled MCP OAuth 2.1 Authorization Server and dynamic SQLAlchemy model factory (sync + async SQLAlchemy 2.0)
 - `fastapi_core.security` — outbound SSRF guards (`ssrf`), bounded sliding-window rate limiting (`ratelimit`), and pure ASGI edge security / request-ID middleware (`headers`)
 - `fastapi_core.resilience` — event-loop-aware shared `httpx.AsyncClient`, circuit breaker, and bounded retry helper (`http`)
 - `fastapi_core.observability` — request-correlated JSON/dev logging (`logging`) and liveness/readiness probe router factory (`health`)
@@ -54,6 +54,7 @@ It exposes four cohesive subpackages built strictly from native FastAPI primitiv
     ├── test_http_resilience.py
     ├── test_logging.py
     ├── test_oauth.py
+    ├── test_oauth_sync.py
     ├── test_ratelimit.py
     └── test_ssrf.py
 ```

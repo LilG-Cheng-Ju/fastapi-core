@@ -1,6 +1,7 @@
 """Unit and ASGI integration tests for EdgeSecurityMiddleware and headers."""
 
 from collections.abc import AsyncGenerator
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -221,3 +222,212 @@ async def test_edge_middleware_passes_non_http_scopes_through() -> None:
     await middleware({"type": "websocket"}, _noop_receive, _noop_send)
     assert seen_scopes == ["lifespan", "websocket"]
     assert get_request_id() == "-"
+
+
+def test_default_config_omits_optional_headers_matching_v0_1_0() -> None:
+    for policy in (None, ""):
+        headers = MutableHeaders()
+        apply_security_headers(
+            "/api/v1/items",
+            headers,
+            config=EdgeSecurityConfig(permissions_policy=policy),
+        )
+        assert "Permissions-Policy" not in headers
+        assert set(headers.keys()) == {
+            "x-content-type-options",
+            "x-frame-options",
+            "referrer-policy",
+            "content-security-policy",
+            "cache-control",
+        }
+
+
+def test_apply_security_headers_permissions_policy_and_extra_headers() -> None:
+    policy = "geolocation=(), microphone=(), camera=()"
+    config = EdgeSecurityConfig(
+        permissions_policy=policy,
+        extra_headers=(
+            ("Cross-Origin-Opener-Policy", "same-origin"),
+            ("X-Custom-Edge", "enabled"),
+        ),
+    )
+
+    headers = MutableHeaders()
+    apply_security_headers("/healthz", headers, config=config)
+    assert headers["Permissions-Policy"] == policy
+    assert headers["Cross-Origin-Opener-Policy"] == "same-origin"
+    assert headers["X-Custom-Edge"] == "enabled"
+    assert headers["X-Frame-Options"] == "DENY"
+
+    # Explicit handler headers must never be overwritten.
+    preset = MutableHeaders(
+        {
+            "Permissions-Policy": "camera=(self)",
+            "Cross-Origin-Opener-Policy": "unsafe-none",
+            "X-Custom-Edge": "route-override",
+        }
+    )
+    apply_security_headers("/healthz", preset, config=config)
+    assert preset["Permissions-Policy"] == "camera=(self)"
+    assert preset["Cross-Origin-Opener-Policy"] == "unsafe-none"
+    assert preset["X-Custom-Edge"] == "route-override"
+
+
+def test_extra_headers_normalized_to_hashable_tuples() -> None:
+    raw_list: Any = [["X-One", "1"], ("X-Two", "2")]
+    cfg = EdgeSecurityConfig(extra_headers=raw_list)
+    assert cfg.extra_headers == (("X-One", "1"), ("X-Two", "2"))
+    assert isinstance(hash(cfg), int)
+
+
+@pytest.mark.asyncio
+async def test_install_edge_middleware_forwards_optional_headers_and_masked_500() -> (
+    None
+):
+    policy = "geolocation=(), microphone=(), camera=()"
+    app = FastAPI()
+    install_edge_middleware(
+        app,
+        permissions_policy=policy,
+        extra_headers=(
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+            ("X-Edge-Tag", "v2"),
+        ),
+    )
+
+    @app.get("/api/items")
+    async def _items() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/api/custom")
+    async def _custom() -> JSONResponse:
+        return JSONResponse(
+            {"ok": True},
+            headers={
+                "Permissions-Policy": "geolocation=(self)",
+                "X-Edge-Tag": "custom",
+            },
+        )
+
+    @app.get("/api/boom")
+    async def _boom() -> None:
+        raise RuntimeError("internal failure")
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        ok = await client.get("/api/items")
+        assert ok.status_code == 200
+        assert ok.headers["Permissions-Policy"] == policy
+        assert ok.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        assert ok.headers["X-Edge-Tag"] == "v2"
+
+        custom = await client.get("/api/custom")
+        assert custom.status_code == 200
+        assert custom.headers["Permissions-Policy"] == "geolocation=(self)"
+        assert custom.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        assert custom.headers["X-Edge-Tag"] == "custom"
+
+        boom = await client.get("/api/boom", headers={"X-Request-ID": "trace-opt-500"})
+        assert boom.status_code == 500
+        assert boom.json() == {
+            "detail": "Internal server error",
+            "request_id": "trace-opt-500",
+        }
+        assert boom.headers["X-Request-ID"] == "trace-opt-500"
+        assert boom.headers["Permissions-Policy"] == policy
+        assert boom.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        assert boom.headers["X-Edge-Tag"] == "v2"
+        assert boom.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_install_edge_middleware_defaults_and_config_precedence() -> None:
+    app = FastAPI()
+    install_edge_middleware(app)
+
+    @app.get("/ping")
+    async def _ping() -> dict[str, str]:
+        return {"status": "ok"}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        resp = await client.get("/ping")
+        assert resp.status_code == 200
+        assert "Permissions-Policy" not in resp.headers
+
+    # Explicit config= takes precedence over keyword options.
+    override_app = FastAPI()
+    install_edge_middleware(
+        override_app,
+        config=EdgeSecurityConfig(permissions_policy="camera=()"),
+        permissions_policy="microphone=()",
+        extra_headers=(("X-Ignored", "1"),),
+    )
+
+    @override_app.get("/ping")
+    async def _ping_override() -> dict[str, str]:
+        return {"status": "ok"}
+
+    async with AsyncClient(
+        transport=ASGITransport(app=override_app),
+        base_url="http://test",
+    ) as client:
+        resp = await client.get("/ping")
+        assert resp.headers["Permissions-Policy"] == "camera=()"
+        assert "X-Ignored" not in resp.headers
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"permissions_policy": "camera=()\r\nX-Injected: 1"},
+        {"permissions_policy": "camera=()\nX-Injected: 1"},
+        {"permissions_policy": "camera=()\x00"},
+        {"permissions_policy": "camera=()\u2603"},
+        {"permissions_policy": "   "},
+        {"permissions_policy": " camera=()"},
+        {"permissions_policy": "camera=() "},
+        {"extra_headers": (("", "value"),)},
+        {"extra_headers": (("Bad Name", "value"),)},
+        {"extra_headers": (("X-Bad:Name", "value"),)},
+        {"extra_headers": (("X-Bad\r\nName", "value"),)},
+        {"extra_headers": (("X-Good", "bad\r\nvalue"),)},
+        {"extra_headers": (("X-Good", "bad\nvalue"),)},
+        {"extra_headers": (("X-Good", "bad\x00value"),)},
+        {"extra_headers": (("X-Good", "non-latin1-\u2603"),)},
+        {"extra_headers": (("X-Good", " leading"),)},
+        {"extra_headers": (("X-Good", "trailing "),)},
+        {"extra_headers": (("X-Good", "\tval"),)},
+        {"extra_headers": (("X-Dup", "1"), ("x-dup", "2"))},
+        {"extra_headers": (("X-Frame-Options", "SAMEORIGIN"),)},
+        {"extra_headers": (("x-content-type-options", "nosniff"),)},
+        {"extra_headers": (("Permissions-Policy", "camera=()"),)},
+        {"extra_headers": (("Cache-Control", "no-store"),)},
+        {"extra_headers": (("Pragma", "no-cache"),)},
+        {"extra_headers": (("Referrer-Policy", "no-referrer"),)},
+        {"extra_headers": (("Content-Security-Policy", "default-src 'self'"),)},
+        {"extra_headers": (("X-Request-ID", "fixed"),)},
+        {
+            "request_id_header": "X-Correlation-ID",
+            "extra_headers": (("x-correlation-id", "fixed"),),
+        },
+        {"extra_headers": (("Content-Length", "0"),)},
+        {"extra_headers": (("Transfer-Encoding", "chunked"),)},
+        {"extra_headers": (("Connection", "close"),)},
+        {"extra_headers": (("Keep-Alive", "timeout=5"),)},
+        {"extra_headers": (("Upgrade", "h2c"),)},
+        {"extra_headers": (("TE", "trailers"),)},
+        {"extra_headers": (("Trailer", "Expires"),)},
+        {"extra_headers": (("Host", "example.com"),)},
+        {"extra_headers": (("Proxy-Connection", "keep-alive"),)},
+    ],
+)
+def test_edge_security_config_rejects_invalid_headers(
+    kwargs: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError):
+        EdgeSecurityConfig(**kwargs)  # type: ignore[arg-type]

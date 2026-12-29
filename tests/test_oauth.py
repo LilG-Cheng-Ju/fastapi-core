@@ -1,9 +1,10 @@
 """Comprehensive standalone tests for the decoupled fastapi_core.oauth package."""
 
 import ast
+import asyncio
 import base64
 import re
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,6 +53,7 @@ _EXPECTED_EXPORTS = {
     "OAuthPrincipal",
     "OAuthWiring",
     "DbDependency",
+    "DbSession",
     "SettingsDependency",
     "PrincipalDependency",
     "PrincipalLookupFn",
@@ -64,7 +66,9 @@ _EXPECTED_EXPORTS = {
     "hash_secret",
     "generate_prefixed_token",
     "revoke_all_user_grants",
+    "revoke_all_user_grants_sync",
     "cleanup_user_oauth_records",
+    "cleanup_user_oauth_records_sync",
     "OAuthRouters",
     "create_oauth_routers",
     "PublicOAuthCorsMiddleware",
@@ -121,6 +125,8 @@ async def _build_harness(
     expose_headers: Sequence[str] | None = None,
     register_limit: int | None = None,
     default_users: dict[str, tuple[bool, bool, bool]] | None = None,
+    database_url: str = "sqlite+aiosqlite:///:memory:",
+    lookup_hook: Callable[[], Awaitable[None]] | None = None,
 ) -> _Harness:
     settings = oauth_settings or OAuthSettings(
         supported_scopes=_TEST_SCOPES,
@@ -128,7 +134,7 @@ async def _build_harness(
         resource_name="Example MCP",
     )
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(database_url)
     _enable_sqlite_foreign_keys(engine)
     async with engine.begin() as conn:
         await conn.run_sync(_TestBase.metadata.create_all)
@@ -162,6 +168,8 @@ async def _build_harness(
     async def _lookup_principal(
         db: AsyncSession, user_id: str
     ) -> OAuthPrincipal | None:
+        if lookup_hook is not None:
+            await lookup_hook()
         user = await db.get(_TestUser, user_id)
         if user is None:
             return None
@@ -532,6 +540,39 @@ def test_isolated_model_factory_schema_and_cors_path_normalization() -> None:
     )
     assert isolated.client.__table__.c["is_dynamic"].server_default is not None
     assert isolated.client.__table__.c["is_active"].server_default is not None
+
+    # Default user_id_length=36 guarantees zero schema drift for UUID user PKs.
+    for col in (
+        isolated.client.__table__.c["created_by_user_id"],
+        isolated.grant.__table__.c["user_id"],
+        isolated.authorization_code.__table__.c["user_id"],
+    ):
+        assert isinstance(col.type, String)
+        assert col.type.length == 36
+
+    # Custom user_id_length=128 applies to all three user FK columns.
+    class _WideUidBase(DeclarativeBase):
+        pass
+
+    wide_models = create_oauth_models(
+        _WideUidBase, user_fk="users.uid", user_id_length=128
+    )
+    for col in (
+        wide_models.client.__table__.c["created_by_user_id"],
+        wide_models.grant.__table__.c["user_id"],
+        wide_models.authorization_code.__table__.c["user_id"],
+    ):
+        assert isinstance(col.type, String)
+        assert col.type.length == 128
+
+    # Invalid user_id_length values fail fast before declaring any tables on Base.
+    for bad_length in (0, -1, -128, True, False, "128"):
+        class _InvalidBase(DeclarativeBase):
+            pass
+
+        with pytest.raises(ValueError, match="user_id_length"):
+            create_oauth_models(_InvalidBase, user_id_length=bad_length)  # type: ignore[arg-type]
+        assert len(_InvalidBase.metadata.tables) == 0
 
     default_paths = build_public_oauth_cors_paths("/mcp")
     assert default_paths["/.well-known/oauth-protected-resource"] == "GET, OPTIONS"
@@ -1749,3 +1790,146 @@ async def test_create_admin_client_service_validation_returns_422() -> None:
             assert empty_scope_exc.value.status_code == 422
     finally:
         await harness.engine.dispose()
+
+
+async def test_async_concurrent_code_redemption_and_refresh_rotation_are_atomic(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "async_oauth_race.db"
+    barrier_active = False
+    arrived = 0
+    release = asyncio.Event()
+
+    async def _barrier_hook() -> None:
+        nonlocal arrived
+        if not barrier_active:
+            return
+        arrived += 1
+        if arrived >= 2:
+            release.set()
+        await asyncio.wait_for(release.wait(), timeout=5.0)
+
+    harness = await _build_harness(
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        lookup_hook=_barrier_hook,
+    )
+    human_headers = {"Authorization": "Bearer test-user-member"}
+    try:
+        async with harness.client as client:
+            reg = await _register_public_client(client)
+            verifier = "c" * 64
+            auth_resp = await client.get(
+                "/oauth/authorize",
+                params={
+                    "client_id": reg["client_id"],
+                    "redirect_uri": reg["redirect_uris"][0],
+                    "response_type": "code",
+                    "state": "race-code",
+                    "code_challenge": compute_pkce_s256(verifier),
+                    "code_challenge_method": "S256",
+                    "resource": "http://test/mcp",
+                },
+            )
+            assert auth_resp.status_code == 302
+            req_id = parse_qs(urlsplit(auth_resp.headers["location"]).query)[
+                "request_id"
+            ][0]
+            dec = await client.post(
+                "/api/v1/oauth/authorize/decision",
+                headers=human_headers,
+                json={
+                    "request_id": req_id,
+                    "decision": "approve",
+                    "approved_scopes": ["items:read"],
+                },
+            )
+            assert dec.status_code == 200
+            code = parse_qs(urlsplit(dec.json()["redirect_to"]).query)["code"][0]
+
+            # Both concurrent requests pass SELECT before racing on UPDATE RETURNING.
+            barrier_active = True
+            arrived = 0
+            release.clear()
+            token_form = {
+                "grant_type": "authorization_code",
+                "client_id": reg["client_id"],
+                "code": code,
+                "redirect_uri": reg["redirect_uris"][0],
+                "code_verifier": verifier,
+                "resource": "http://test/mcp",
+            }
+            r1, r2 = await asyncio.gather(
+                client.post("/oauth/token", data=token_form),
+                client.post("/oauth/token", data=token_form),
+            )
+            barrier_active = False
+
+            statuses = sorted([r1.status_code, r2.status_code])
+            assert statuses == [200, 400], (
+                r1.status_code,
+                r1.text,
+                r2.status_code,
+                r2.text,
+            )
+            winner = r1 if r1.status_code == 200 else r2
+            loser = r2 if r1.status_code == 200 else r1
+            assert loser.json()["error"] == "invalid_grant"
+
+            # Loser's post-rollback replay detection must revoke the winner's grant!
+            revoked_check = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {winner.json()['access_token']}"},
+            )
+            assert revoked_check.status_code == 401
+
+            # Concurrent refresh-token rotation: one wins, loser revokes entire grant.
+            flow = await _complete_pkce_grant(
+                client,
+                human_headers,
+                client_id=reg["client_id"],
+                redirect_uri=reg["redirect_uris"][0],
+                verifier="r" * 64,
+            )
+            rt1 = flow["tokens"]["refresh_token"]
+
+            barrier_active = True
+            arrived = 0
+            release.clear()
+            refresh_form = {
+                "grant_type": "refresh_token",
+                "client_id": reg["client_id"],
+                "refresh_token": rt1,
+            }
+            rr1, rr2 = await asyncio.gather(
+                client.post("/oauth/token", data=refresh_form),
+                client.post("/oauth/token", data=refresh_form),
+            )
+            barrier_active = False
+
+            assert sorted([rr1.status_code, rr2.status_code]) == [200, 400]
+            ref_winner = rr1 if rr1.status_code == 200 else rr2
+            ref_loser = rr2 if rr1.status_code == 200 else rr1
+            assert ref_loser.json()["error"] == "invalid_grant"
+
+            # Winner's rotated access & refresh tokens are immediately revoked!
+            assert (
+                await client.post(
+                    "/mcp",
+                    headers={
+                        "Authorization": f"Bearer {ref_winner.json()['access_token']}"
+                    },
+                )
+            ).status_code == 401
+            assert (
+                await client.post(
+                    "/oauth/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": reg["client_id"],
+                        "refresh_token": ref_winner.json()["refresh_token"],
+                    },
+                )
+            ).status_code == 400
+    finally:
+        await harness.engine.dispose()
+

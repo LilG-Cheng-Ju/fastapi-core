@@ -1,19 +1,20 @@
-# Specification (`fastapi-core` v0.1.0)
+# Specification (`fastapi-core` v0.2.0)
 
 Lightweight Spec-Driven Development (SDD) contract for `fastapi-core`. Keep this document synchronized with code and test changes. See [DECISIONS.md](DECISIONS.md) for architectural rationale.
 
 ## 0. Scope & Runtime Contract
 
-- **Distribution / import**: `fastapi-core` (`import fastapi_core`, `__version__ = "0.1.0"`)
+- **Distribution / import**: `fastapi-core` (`import fastapi_core`, `__version__ = "0.2.0"`)
 - **Python**: `>=3.11` (CI matrix: `3.11`, `3.12`)
 - **Typing**: PEP 561 `py.typed`, strict `mypy` (`pydantic.mypy`)
 - **Composition model**: FastAPI `Depends` factories, pure ASGI middleware, and `APIRouter` factories — zero custom route decorators and no `BaseHTTPMiddleware`
 - **Runtime dependencies**:
+  - `anyio>=4.1.0,<5.0.0`
   - `fastapi>=0.118.0,<1.0.0`
-  - `pydantic>=2.10.0,<3.0.0`
   - `httpx>=0.28.0,<1.0.0`
-  - `sqlalchemy[asyncio]>=2.0.36,<3.0.0`
+  - `pydantic>=2.10.0,<3.0.0`
   - `python-multipart>=0.0.9,<1.0.0`
+  - `sqlalchemy[asyncio]>=2.0.36,<3.0.0`
 
 ---
 
@@ -38,7 +39,7 @@ Self-contained MCP OAuth 2.1 Authorization Server. Must have **zero imports** fr
 
 ### 1.2 Public Exports
 
-`OAuthModels`, `create_oauth_models`, `OAuthSettings`, `OAuthPrincipal`, `OAuthWiring`, `DbDependency`, `SettingsDependency`, `PrincipalDependency`, `PrincipalLookupFn`, `OriginResolverFn`, `RateLimitDependency`, `OAuthService`, `OAuthProtocolError`, `compute_pkce_s256`, `verify_pkce_s256`, `hash_secret`, `generate_prefixed_token`, `revoke_all_user_grants`, `cleanup_user_oauth_records`, `OAuthRouters`, `create_oauth_routers`, `PublicOAuthCorsMiddleware`, `build_public_oauth_cors_paths`.
+`DbDependency`, `DbSession`, `OAuthModels`, `OAuthPrincipal`, `OAuthProtocolError`, `OAuthRouters`, `OAuthService`, `OAuthSettings`, `OAuthWiring`, `OriginResolverFn`, `PrincipalDependency`, `PrincipalLookupFn`, `PublicOAuthCorsMiddleware`, `RateLimitDependency`, `SettingsDependency`, `build_public_oauth_cors_paths`, `cleanup_user_oauth_records`, `cleanup_user_oauth_records_sync`, `compute_pkce_s256`, `create_oauth_models`, `create_oauth_routers`, `generate_prefixed_token`, `hash_secret`, `revoke_all_user_grants`, `revoke_all_user_grants_sync`, `verify_pkce_s256`.
 
 ### 1.3 Configuration & Wiring Contracts
 
@@ -70,10 +71,11 @@ Self-contained MCP OAuth 2.1 Authorization Server. Must have **zero imports** fr
 
 #### Type Aliases
 
-- `DbDependency = Callable[[], AsyncGenerator[AsyncSession, None]]`
+- `DbSession = AsyncSession | Session`
+- `DbDependency = Callable[[], AsyncGenerator[AsyncSession, None]] | Callable[[], Generator[Session, None, None]]`
 - `SettingsDependency = Callable[..., OAuthSettings]`
 - `PrincipalDependency = Callable[..., OAuthPrincipal | Awaitable[OAuthPrincipal]]`
-- `PrincipalLookupFn = Callable[[AsyncSession, str], Awaitable[OAuthPrincipal | None]]`
+- `PrincipalLookupFn = Callable[[AsyncSession, str], OAuthPrincipal | None | Awaitable[OAuthPrincipal | None]] | Callable[[Session, str], OAuthPrincipal | None | Awaitable[OAuthPrincipal | None]]`
 - `OriginResolverFn = Callable[[Request, OAuthSettings], str]`
 - `RateLimitDependency = Callable[..., None]`
 
@@ -82,9 +84,12 @@ Self-contained MCP OAuth 2.1 Authorization Server. Must have **zero imports** fr
 Required fields: `models`, `get_db`, `get_oauth_settings`, `require_consent_user`, `require_admin_user`, `lookup_principal`, `resolve_public_origin`, `rate_limit_discovery`, `rate_limit_register`, `rate_limit_authorize`, `rate_limit_token`.
 Optional field: `resource_path: str = "/mcp"`. `OAuthWiring.resource_path` (which registers routes and CORS paths) must match `OAuthSettings.resource_path` (which populates and validates RFC 9728/8707 `resource` URIs).
 
-### 1.4 Database Schema (`create_oauth_models(base, *, user_fk="users.id")`)
+### 1.4 Database Schema (`create_oauth_models(base, *, user_fk="users.id", user_id_length=36)`)
 
 Returns `OAuthModels(client, auth_request, grant, authorization_code, token)`. Call once per SQLAlchemy `DeclarativeBase`. Every model sets `__mapper_args__ = {"confirm_deleted_rows": False}`.
+
+- `user_id_length: int = 36` is validated **before** declaring any ORM classes on `base`: passing a `bool`, non-`int`, or value `< 1` raises `ValueError` without mutating `base.metadata`.
+- `String(user_id_length)` is applied to `oauth_clients.created_by_user_id`, `oauth_grants.user_id`, and `oauth_authorization_codes.user_id` (default `36` preserves exact UUID-width schema; pass e.g. `128` for longer external provider UIDs).
 
 #### `oauth_clients`
 | Column | Type | Nullable | Constraints / Defaults |
@@ -100,7 +105,7 @@ Returns `OAuthModels(client, auth_request, grant, authorization_code, token)`. C
 | `scopes` | `JSON` | No | Default `list` |
 | `is_dynamic` | `Boolean` | No | Default `True`, `server_default=sa.true()` |
 | `is_active` | `Boolean` | No | Default `True`, `server_default=sa.true()` |
-| `created_by_user_id` | `String(36)` | Yes | FK `user_fk` (`ON DELETE SET NULL`), indexed |
+| `created_by_user_id` | `String(user_id_length)` | Yes | FK `user_fk` (`ON DELETE SET NULL`), indexed (default `36`) |
 | `created_at` | `DateTime(timezone=True)` | No | Default UTC now |
 | `updated_at` | `DateTime(timezone=True)` | No | Default/onupdate UTC now |
 
@@ -123,7 +128,7 @@ Returns `OAuthModels(client, auth_request, grant, authorization_code, token)`. C
 | Column | Type | Nullable | Constraints / Defaults |
 |---|---|---|---|
 | `id` | `String(36)` | No | PK, UUID4 string default |
-| `user_id` | `String(36)` | No | FK `user_fk` (`ON DELETE CASCADE`), indexed |
+| `user_id` | `String(user_id_length)` | No | FK `user_fk` (`ON DELETE CASCADE`), indexed (default `36`) |
 | `client_id` | `String(128)` | No | FK `oauth_clients.client_id` (`ON DELETE CASCADE`), indexed |
 | `scopes` | `JSON` | No | Default `list` |
 | `resource` | `String(512)` | Yes | Bound RFC 8707 indicator |
@@ -137,7 +142,7 @@ Returns `OAuthModels(client, auth_request, grant, authorization_code, token)`. C
 | `id` | `String(36)` | No | PK, UUID4 string default |
 | `code_hash` | `String(64)` | No | `UNIQUE`, indexed (SHA-256 hex) |
 | `client_id` | `String(128)` | No | FK `oauth_clients.client_id` (`ON DELETE CASCADE`), indexed |
-| `user_id` | `String(36)` | No | FK `user_fk` (`ON DELETE CASCADE`), indexed |
+| `user_id` | `String(user_id_length)` | No | FK `user_fk` (`ON DELETE CASCADE`), indexed (default `36`) |
 | `grant_id` | `String(36)` | Yes | FK `oauth_grants.id` (`ON DELETE SET NULL`), indexed |
 | `redirect_uri` | `String(1024)` | No | Exact match enforced on exchange |
 | `scopes` | `JSON` | No | Default `list` |
@@ -198,11 +203,19 @@ Protocol errors serialize via `OAuthProtocolError.to_json_response()` as `{"erro
 
 ### 1.7 Service & Helper Contracts
 
-- `OAuthService(db: AsyncSession, settings: OAuthSettings, models: OAuthModels)`: stateless async service; `verify_access_token(raw_token: str) -> tuple[str, frozenset[str]]` raises `HTTPException(401)` on unknown, non-access, revoked, expired, or inactive-client tokens and throttles `grant.last_used_at` writes. Host app checks user active status and RBAC.
+- `OAuthService(db: DbSession, settings: OAuthSettings, models: OAuthModels)`: stateless async service supporting both SQLAlchemy `AsyncSession` and synchronous `Session`:
+  - **Session dispatch**: branches to sync handling strictly on `isinstance(db, Session)`; `AsyncSession` and duck-typed async sessions follow the untouched async path directly on the event loop.
+  - **Sync execution & thread safety**: blocking sync `Session` operations are offloaded via `starlette.concurrency.run_in_threadpool` under a per-`Session` `threading.Lock` stored in `db.info`. Sync `Result`/`ScalarResult` rows are materialized (`.first()` / `.all()`) inside the worker thread so the event loop never performs SQL I/O.
+  - **`expire_on_commit=True` & rollback safety**: sync commits snapshot required attributes beforehand and temporarily set `db.expire_on_commit = False` (restored in `finally` under the session lock), preventing post-commit lazy-load SQL on the event loop even with default `sessionmaker(expire_on_commit=True)`. Concurrent rollback paths capture needed IDs into locals before `rollback()`.
+  - **Session scoping assumption**: hosts should inject one `Session` per request. Sharing a single sync `Session` across concurrent tasks serializes them on worker threads under the per-session lock.
+  - **`lookup_principal` dispatch**: passes the raw `self.db` session; when `db` is a sync `Session`, the callable is invoked in the worker thread under the session lock, and if its return value is awaitable (`inspect.isawaitable(...)`) it is awaited on the event loop. An `async def lookup_principal` given a sync `Session` runs on the event loop and must not perform blocking I/O.
+  - `verify_access_token(raw_token: str) -> tuple[str, frozenset[str]]`: raises `HTTPException(401)` on unknown, non-access, revoked, expired, or inactive-client tokens and throttles `grant.last_used_at` writes. Host app checks user active status and RBAC.
 - Crypto/token utilities: `hash_secret(plaintext)`, `generate_prefixed_token(prefix, *, num_bytes=32, prefix_length=14)`, `compute_pkce_s256(verifier)`, `verify_pkce_s256(verifier, expected_challenge)` (constant-time `secrets.compare_digest`).
-- Lifecycle utilities:
-  - `await revoke_all_user_grants(db, user_id, *, models, now=None) -> int` (caller commits).
-  - `await cleanup_user_oauth_records(db, user_id, *, models) -> None` (deletes user tokens, codes, grants, and nulls `created_by_user_id` before user deletion).
+- Lifecycle utilities (all leave transaction commit to the caller):
+  - `await revoke_all_user_grants(db: DbSession, user_id: str, *, models: OAuthModels, now: datetime | None = None) -> int` (caller commits; for sync `Session`, delegates to `revoke_all_user_grants_sync` in the worker threadpool under the per-session lock).
+  - `revoke_all_user_grants_sync(db: Session, user_id: str, *, models: OAuthModels, now: datetime | None = None) -> int` (pure synchronous execution directly on `db`, no threadpool or lock, caller commits; safe inside transactional sync services and `def` routes).
+  - `await cleanup_user_oauth_records(db: DbSession, user_id: str, *, models: OAuthModels) -> None` (deletes user tokens, codes, grants, and nulls `created_by_user_id` before user deletion; caller commits; delegates to `cleanup_user_oauth_records_sync` for sync `Session`).
+  - `cleanup_user_oauth_records_sync(db: Session, user_id: str, *, models: OAuthModels) -> None` (pure synchronous counterpart executed directly on `db`, no threadpool or lock, caller commits).
 
 ### 1.8 Security Invariants
 
@@ -256,7 +269,7 @@ Protocol errors serialize via `OAuthProtocolError.to_json_response()` as `{"erro
 ### 2.3 Edge Security Middleware (`fastapi_core.security.headers`)
 
 - `REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")`
-- `EdgeSecurityConfig` (frozen dataclass):
+- `EdgeSecurityConfig` (frozen dataclass with `slots=True`):
 
 | Field | Default |
 |---|---|
@@ -271,16 +284,29 @@ Protocol errors serialize via `OAuthProtocolError.to_json_response()` as `{"erro
 | `frame_options` | `"DENY"` |
 | `mask_unhandled_exceptions` | `True` |
 | `request_id_header` | `"X-Request-ID"` |
+| `permissions_policy` | `None` (`str \| None`) |
+| `extra_headers` | `()` (`tuple[tuple[str, str], ...]`) |
 
+- **`EdgeSecurityConfig.__post_init__` validation** (raises `ValueError` on invalid input):
+  - `permissions_policy`: must be `str | None`. Non-`None` values reject CR/LF/NUL and other ASCII control characters except HTAB (`\t`), leading or trailing whitespace, and non-`latin-1` characters.
+  - `extra_headers`: each entry must be a 2-element `(name, value)` tuple or list of strings and is normalized to `tuple[tuple[str, str], ...]`.
+    - Header names must be non-empty RFC 9110 tokens (`^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$`).
+    - Header values enforce the same validation as `permissions_policy` (no CR/LF/NUL/CTL except HTAB, no leading/trailing whitespace, `latin-1` encodable).
+    - Rejects case-insensitive duplicate header names.
+    - Rejects managed header names (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy`, `Cache-Control`, `Pragma`, `Permissions-Policy`, and the configured `request_id_header`).
+    - Rejects framing and hop-by-hop header names (`Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Host`, `Proxy-Connection`).
 - Prefix matching boundary rule: `"/"` matches all paths; prefixes ending in `"/"` use `path.startswith(prefix)`; other prefixes match `path == prefix or path.startswith(f"{prefix}/")` (so `/mcp` matches `/mcp` and `/mcp/v1`, not `/mcp-other`).
-- `apply_security_headers(path: str, headers: MutableHeaders, *, config: EdgeSecurityConfig) -> None` sets `X-Content-Type-Options: nosniff`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy` (relaxed on `relaxed_csp_paths` only when `is_dev=True`), `Cache-Control: no-store` (when matching `no_store_prefixes` and not `no_store_exclude_prefixes`), and `Pragma: no-cache` (when matching `pragma_no_cache_prefixes`).
+- `apply_security_headers(path: str, headers: MutableHeaders, *, config: EdgeSecurityConfig) -> None` applies headers in order using `headers.setdefault(...)` (preserving any explicit route-level values):
+  1. Baseline headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy` (relaxed on `relaxed_csp_paths` only when `is_dev=True`), `Cache-Control: no-store` (when matching `no_store_prefixes` and not `no_store_exclude_prefixes`), and `Pragma: no-cache` (when matching `pragma_no_cache_prefixes`).
+  2. `Permissions-Policy` when `config.permissions_policy` is configured and non-empty.
+  3. Each `(header_name, header_value)` in `config.extra_headers` in order.
 - `EdgeSecurityMiddleware` (pure ASGI):
   - Passes non-HTTP scopes straight through.
   - Accepts incoming `X-Request-ID` only if matching `REQUEST_ID_PATTERN`; otherwise generates `uuid.uuid4().hex[:16]`.
   - Binds `request_id_ctx` and always resets the token in `finally`.
   - Tracks `response_started`; injects `request_id_header` and applies edge security headers on `http.response.start`.
-  - When `mask_unhandled_exceptions=True` and an unhandled `Exception` occurs **before** `response_started`, sends `JSONResponse(500, {"detail": "Internal server error", "request_id": req_id})` through the wrapped `send` so masked 500s also carry `X-Request-ID` and security headers. Re-raises if `response_started` is already `True`.
-- `install_edge_middleware(app, *, config=None, ...)` registers `EdgeSecurityMiddleware` cleanly on a `FastAPI` instance.
+  - When `mask_unhandled_exceptions=True` and an unhandled `Exception` occurs **before** `response_started`, sends `JSONResponse(500, {"detail": "Internal server error", "request_id": req_id})` through the wrapped `send` so masked 500s also carry `X-Request-ID`, baseline security headers, `Permissions-Policy`, and `extra_headers`. Re-raises if `response_started` is already `True`.
+- `install_edge_middleware(app, *, config=None, is_dev=False, no_store_prefixes=..., no_store_exclude_prefixes=..., pragma_no_cache_prefixes=..., relaxed_csp_paths=..., mask_unhandled_exceptions=True, permissions_policy=None, extra_headers=()) -> None` registers `EdgeSecurityMiddleware` cleanly on a `FastAPI` instance. When `config` is provided, it takes precedence and all individual keyword options are ignored.
 
 ---
 
@@ -335,11 +361,16 @@ Protocol errors serialize via `OAuthProtocolError.to_json_response()` as `{"erro
 ### 4.2 Health Probes (`fastapi_core.observability.health`)
 
 - `DEFAULT_READYZ_TIMEOUT_SECONDS = 2.0`
-- `create_health_router(*, service_name: str, get_db=None, get_dev_env=None, readyz_timeout_seconds=2.0, liveness_path="/healthz", readiness_path="/readyz", tags=None) -> APIRouter`
+- `create_health_router(*, service_name: str, get_db: Callable[[], AsyncGenerator[AsyncSession, None]] | Callable[[], Generator[Session, None, None]] | None = None, get_dev_env=None, readyz_timeout_seconds=2.0, liveness_path="/healthz", readiness_path="/readyz", tags=None) -> APIRouter`
 - **Liveness (`GET /healthz`)**: returns `200 {"status": "ok", "service": service_name}`; includes `"env": env` only when `get_dev_env` returns a non-empty string.
 - **Readiness (`GET /readyz`)**:
   - When `get_db` is `None`: returns `200 {"status": "ok", "service": service_name}`.
-  - When `get_db` is provided: executes `SELECT 1` wrapped in `asyncio.wait_for(..., timeout=readyz_timeout_seconds)`.
+  - When `get_db` is provided:
+    - **Async `AsyncSession` / duck-typed async path** (`not isinstance(db, Session)`): executes `await asyncio.wait_for(db.execute(text("SELECT 1")), timeout=readyz_timeout_seconds)` directly on the event loop (byte-identical to v0.1.0).
+    - **Sync `Session` path** (`isinstance(db, Session)`):
+      - **Single-flight in-flight guard**: tracks the active sync probe per router instance; if a previous sync probe is still running, immediately fails fast with `503` (raising `TimeoutError` caught by the readiness handler) instead of queueing additional blocked worker threads.
+      - **Bounded worker-thread execution**: runs via `await asyncio.wait_for(anyio.to_thread.run_sync(..., abandon_on_cancel=True), timeout=readyz_timeout_seconds)` (requires `anyio>=4.1.0`), coordinating start/abort state under a lock so cancellation before the worker begins releases the single-flight slot immediately.
+      - **Isolated `Engine.connect()` probe**: when safe (`type(db).execute is Session.execute`, `"execute" not in db.__dict__`, `not db.in_transaction()`, and `isinstance(db.get_bind(), Engine)`), probes using `with engine.connect() as conn: conn.execute(text("SELECT 1"))` inside the worker thread so the injected `Session` stays untouched and avoids cross-thread `Session.close()` races on timeout. Connection-bound, in-transaction, or `execute`-overridden `Session` instances fall back to in-thread `db.execute(text("SELECT 1"))`.
     - Success: `200 {"status": "ok", "service": service_name, "database": "ok"}`.
     - Error or timeout: logs **only** `type(exc).__name__` (no connection strings or exception details) and returns `503 {"status": "unavailable", "service": service_name, "database": "unavailable"}`.
 

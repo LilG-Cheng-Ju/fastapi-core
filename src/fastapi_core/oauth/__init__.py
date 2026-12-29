@@ -2,6 +2,7 @@
 
 from fastapi_core.oauth.config import (
     DbDependency,
+    DbSession,
     OAuthPrincipal,
     OAuthSettings,
     OAuthWiring,
@@ -21,15 +22,18 @@ from fastapi_core.oauth.service import (
     OAuthProtocolError,
     OAuthService,
     cleanup_user_oauth_records,
+    cleanup_user_oauth_records_sync,
     compute_pkce_s256,
     generate_prefixed_token,
     hash_secret,
     revoke_all_user_grants,
+    revoke_all_user_grants_sync,
     verify_pkce_s256,
 )
 
 __all__ = [
     "DbDependency",
+    "DbSession",
     "OAuthModels",
     "OAuthPrincipal",
     "OAuthProtocolError",
@@ -45,11 +49,13 @@ __all__ = [
     "SettingsDependency",
     "build_public_oauth_cors_paths",
     "cleanup_user_oauth_records",
+    "cleanup_user_oauth_records_sync",
     "compute_pkce_s256",
     "create_oauth_models",
     "create_oauth_routers",
     "generate_prefixed_token",
     "hash_secret",
     "revoke_all_user_grants",
+    "revoke_all_user_grants_sync",
     "verify_pkce_s256",
 ]

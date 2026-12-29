@@ -15,6 +15,55 @@ from fastapi_core.observability.logging import request_id_ctx
 logger = logging.getLogger(__name__)
 
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_INVALID_HEADER_VALUE_PATTERN = re.compile(r"[\r\n\x00-\x08\x0b-\x1f\x7f]")
+_MANAGED_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "x-content-type-options",
+        "x-frame-options",
+        "referrer-policy",
+        "content-security-policy",
+        "cache-control",
+        "pragma",
+        "permissions-policy",
+    }
+)
+_FORBIDDEN_EXTRA_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "host",
+        "proxy-connection",
+    }
+)
+
+
+def _validate_header_name(name: str, *, field_name: str) -> None:
+    if not name or not _HEADER_NAME_PATTERN.fullmatch(name):
+        raise ValueError(f"Invalid HTTP header name in {field_name}: {name!r}")
+
+
+def _validate_header_value(value: str, *, field_name: str) -> None:
+    if _INVALID_HEADER_VALUE_PATTERN.search(value):
+        raise ValueError(
+            f"Invalid control character in HTTP header value for {field_name}"
+        )
+    if value != value.strip():
+        raise ValueError(
+            f"HTTP header value for {field_name} must not have leading or "
+            "trailing whitespace"
+        )
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"HTTP header value for {field_name} must be latin-1 encodable"
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +81,50 @@ class EdgeSecurityConfig:
     frame_options: str = "DENY"
     mask_unhandled_exceptions: bool = True
     request_id_header: str = "X-Request-ID"
+    permissions_policy: str | None = None
+    extra_headers: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.permissions_policy is not None:
+            if not isinstance(self.permissions_policy, str):
+                raise ValueError("permissions_policy must be a string or None")
+            _validate_header_value(
+                self.permissions_policy, field_name="permissions_policy"
+            )
+
+        managed = _MANAGED_HEADER_NAMES | {self.request_id_header.lower()}
+        seen_names: set[str] = set()
+        normalized: list[tuple[str, str]] = []
+        for entry in self.extra_headers:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise ValueError(
+                    "Each extra_headers entry must be a (name, value) pair"
+                )
+            header_name, header_value = entry
+            if not isinstance(header_name, str) or not isinstance(header_value, str):
+                raise ValueError("extra_headers names and values must be strings")
+            _validate_header_name(header_name, field_name="extra_headers")
+            _validate_header_value(
+                header_value, field_name=f"extra_headers[{header_name}]"
+            )
+            lower_name = header_name.lower()
+            if lower_name in managed:
+                raise ValueError(
+                    f"Header {header_name!r} is managed by EdgeSecurityConfig; "
+                    "configure it via its dedicated field instead"
+                )
+            if lower_name in _FORBIDDEN_EXTRA_HEADER_NAMES:
+                raise ValueError(
+                    f"Header {header_name!r} is a framing/hop-by-hop header and "
+                    "is not allowed in extra_headers"
+                )
+            if lower_name in seen_names:
+                raise ValueError(
+                    f"Duplicate header name in extra_headers: {header_name!r}"
+                )
+            seen_names.add(lower_name)
+            normalized.append((header_name, header_value))
+        object.__setattr__(self, "extra_headers", tuple(normalized))
 
 
 def _matches_prefix(path: str, prefix: str) -> bool:
@@ -71,6 +164,12 @@ def apply_security_headers(
         _matches_prefix(path, prefix) for prefix in config.pragma_no_cache_prefixes
     ):
         headers.setdefault("Pragma", "no-cache")
+
+    if config.permissions_policy and config.permissions_policy.strip():
+        headers.setdefault("Permissions-Policy", config.permissions_policy)
+
+    for header_name, header_value in config.extra_headers:
+        headers.setdefault(header_name, header_value)
 
 
 class EdgeSecurityMiddleware:
@@ -136,8 +235,13 @@ def install_edge_middleware(
     pragma_no_cache_prefixes: tuple[str, ...] = ("/oauth/",),
     relaxed_csp_paths: tuple[str, ...] = ("/docs", "/redoc"),
     mask_unhandled_exceptions: bool = True,
+    permissions_policy: str | None = None,
+    extra_headers: tuple[tuple[str, str], ...] = (),
 ) -> None:
-    """Install EdgeSecurityMiddleware onto a FastAPI application."""
+    """Install EdgeSecurityMiddleware onto a FastAPI application.
+
+    When ``config`` is provided, individual keyword options are ignored.
+    """
     resolved_config = (
         config
         if config is not None
@@ -148,6 +252,8 @@ def install_edge_middleware(
             pragma_no_cache_prefixes=pragma_no_cache_prefixes,
             relaxed_csp_paths=relaxed_csp_paths,
             mask_unhandled_exceptions=mask_unhandled_exceptions,
+            permissions_policy=permissions_policy,
+            extra_headers=extra_headers,
         )
     )
     app.add_middleware(EdgeSecurityMiddleware, config=resolved_config)

@@ -6,9 +6,13 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from fastapi_core.oauth.config import OAuthPrincipal, OAuthSettings, OAuthWiring
+from fastapi_core.oauth.config import (
+    DbSession,
+    OAuthPrincipal,
+    OAuthSettings,
+    OAuthWiring,
+)
 from fastapi_core.oauth.middleware import (
     _build_resource_metadata_path,
     _build_resource_uri,
@@ -70,7 +74,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     api_router = APIRouter(tags=["oauth"])
     admin_router = APIRouter(tags=["admin"])
 
-    DbSession = Annotated[AsyncSession, Depends(wiring.get_db)]
+    DbDep = Annotated[DbSession, Depends(wiring.get_db)]
     SettingsDep = Annotated[OAuthSettings, Depends(wiring.get_oauth_settings)]
     ConsentUser = Annotated[OAuthPrincipal, Depends(wiring.require_consent_user)]
     AdminUser = Annotated[OAuthPrincipal, Depends(wiring.require_admin_user)]
@@ -150,7 +154,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     )
     async def oauth_register_client(
         request: Request,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> JSONResponse:
         """RFC 7591 Dynamic Client Registration."""
@@ -180,7 +184,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     )
     async def oauth_authorize(
         request: Request,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
         client_id: str | None = None,
         redirect_uri: str | None = None,
@@ -245,7 +249,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     )
     async def oauth_token(
         request: Request,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> JSONResponse:
         """OAuth 2.1 token endpoint supporting authorization_code and refresh_token."""
@@ -302,7 +306,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     )
     async def oauth_revoke(
         request: Request,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> JSONResponse:
         """RFC 7009 token revocation endpoint."""
@@ -338,7 +342,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     async def oauth_authorize_preview(
         request_id: Annotated[str, Query(min_length=1, max_length=128)],
         _user: ConsentUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> OAuthAuthorizePreviewResponse:
         """Inspect a pending OAuth authorization request for the consent screen."""
@@ -354,7 +358,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
         request: Request,
         payload: OAuthAuthorizeDecisionRequest,
         user: ConsentUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> OAuthAuthorizeDecisionResponse:
         """Approve or deny a pending OAuth authorization request."""
@@ -373,7 +377,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     )
     async def list_oauth_grants(
         user: ConsentUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> list[OAuthGrantResponse]:
         """List connected OAuth applications granted by the current user."""
@@ -388,7 +392,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     async def revoke_oauth_grant(
         grant_id: str,
         user: ConsentUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> None:
         """Revoke an OAuth application grant owned by the current user."""
@@ -407,7 +411,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     )
     async def list_admin_oauth_clients(
         _admin: AdminUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> list[OAuthAdminClientResponse]:
         """List all registered OAuth clients for administrative management."""
@@ -423,7 +427,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     async def create_admin_oauth_client(
         payload: OAuthAdminClientCreateRequest,
         admin: AdminUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> OAuthAdminClientCreatedResponse:
         """Register a static confidential or public OAuth client."""
@@ -441,7 +445,7 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     async def deactivate_admin_oauth_client(
         client_id: str,
         _admin: AdminUser,
-        db: DbSession,
+        db: DbDep,
         oauth_settings: SettingsDep,
     ) -> None:
         """Deactivate an OAuth client and revoke all grants/tokens issued to it."""

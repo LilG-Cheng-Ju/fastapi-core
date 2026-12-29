@@ -2,18 +2,28 @@
 
 import base64
 import hashlib
+import inspect
 import re
 import secrets
+import threading
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from fastapi import HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import delete, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from fastapi_core.oauth.config import OAuthSettings, PrincipalLookupFn
+from fastapi_core.oauth.config import (
+    DbSession,
+    OAuthPrincipal,
+    OAuthSettings,
+    PrincipalLookupFn,
+)
 from fastapi_core.oauth.middleware import _build_resource_uri
 from fastapi_core.oauth.models import OAuthModels
 from fastapi_core.oauth.schemas import (
@@ -27,6 +37,40 @@ from fastapi_core.oauth.schemas import (
     OAuthGrantResponse,
     OAuthTokenResponse,
 )
+
+_T = TypeVar("_T")
+_SYNC_SESSION_LOCK_KEY = "_fastapi_core_oauth_sync_lock"
+_SYNC_SESSION_LOCK_INIT = threading.Lock()
+
+
+def _get_sync_session_lock(db: Session) -> AbstractContextManager[Any]:
+    """Return a per-Session lock serializing sync SQLAlchemy access across threads."""
+    lock = db.info.get(_SYNC_SESSION_LOCK_KEY)
+    if lock is not None:
+        return cast(AbstractContextManager[Any], lock)
+    with _SYNC_SESSION_LOCK_INIT:
+        lock = db.info.get(_SYNC_SESSION_LOCK_KEY)
+        if lock is None:
+            lock = threading.Lock()
+            db.info[_SYNC_SESSION_LOCK_KEY] = lock
+        return cast(AbstractContextManager[Any], lock)
+
+
+async def _run_sync_db(
+    db: Session,
+    fn: Callable[..., _T],
+    *args: Any,
+    **kwargs: Any,
+) -> _T:
+    """Execute a blocking sync SQLAlchemy call in the threadpool under session lock."""
+    lock = _get_sync_session_lock(db)
+
+    def _locked() -> _T:
+        with lock:
+            return fn(*args, **kwargs)
+
+    return await run_in_threadpool(_locked)
+
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
@@ -326,14 +370,138 @@ def parse_basic_auth_header(auth_header: str) -> tuple[str, str]:
 
 
 class OAuthService:
-    """Stateless async service implementing OAuth 2.1 flows and persistence."""
+    """Stateless async service implementing OAuth 2.1 flows and persistence.
+
+    Accepts either an async SQLAlchemy ``AsyncSession`` (awaited directly on the
+    event loop) or a synchronous SQLAlchemy ``Session`` (offloaded to the worker
+    threadpool under a per-session lock so the event loop is never blocked).
+    """
 
     def __init__(
-        self, db: AsyncSession, settings: OAuthSettings, models: OAuthModels
+        self, db: DbSession, settings: OAuthSettings, models: OAuthModels
     ) -> None:
-        self.db = db
+        self.db: DbSession = db
         self.settings = settings
         self.models = models
+
+    # ------------------------------------------------------------------
+    # Internal Sync / Async SQLAlchemy Session Helpers
+    # ------------------------------------------------------------------
+
+    async def _db_add(self, *instances: Any) -> None:
+        if isinstance(self.db, Session):
+            db = self.db
+
+            def _add_all() -> None:
+                for instance in instances:
+                    db.add(instance)
+
+            await _run_sync_db(db, _add_all)
+            return
+        for instance in instances:
+            self.db.add(instance)
+
+    async def _db_get(self, entity: type[Any], ident: Any) -> Any:
+        if isinstance(self.db, Session):
+            return await _run_sync_db(self.db, self.db.get, entity, ident)
+        return await self.db.get(entity, ident)
+
+    async def _db_scalar(self, statement: Any) -> Any:
+        if isinstance(self.db, Session):
+            return await _run_sync_db(self.db, self.db.scalar, statement)
+        return await self.db.scalar(statement)
+
+    async def _db_scalars_all(self, statement: Any) -> list[Any]:
+        if isinstance(self.db, Session):
+            db = self.db
+            return await _run_sync_db(db, lambda: list(db.scalars(statement).all()))
+        return list((await self.db.scalars(statement)).all())
+
+    async def _db_execute(self, statement: Any) -> None:
+        if isinstance(self.db, Session):
+            await _run_sync_db(self.db, self.db.execute, statement)
+            return
+        await self.db.execute(statement)
+
+    async def _db_execute_first(self, statement: Any) -> Any:
+        if isinstance(self.db, Session):
+            db = self.db
+            return await _run_sync_db(db, lambda: db.execute(statement).first())
+        return (await self.db.execute(statement)).first()
+
+    async def _db_execute_all(self, statement: Any) -> list[Any]:
+        if isinstance(self.db, Session):
+            db = self.db
+            return await _run_sync_db(db, lambda: list(db.execute(statement).all()))
+        return list((await self.db.execute(statement)).all())
+
+    async def _db_flush(self) -> None:
+        if isinstance(self.db, Session):
+            await _run_sync_db(self.db, self.db.flush)
+            return
+        await self.db.flush()
+
+    async def _db_commit(self) -> None:
+        if isinstance(self.db, Session):
+            db = self.db
+
+            def _commit_without_expiring() -> None:
+                prev_expire = db.expire_on_commit
+                db.expire_on_commit = False
+                try:
+                    db.commit()
+                finally:
+                    db.expire_on_commit = prev_expire
+
+            await _run_sync_db(db, _commit_without_expiring)
+            return
+        await self.db.commit()
+
+    async def _db_rollback(self) -> None:
+        if isinstance(self.db, Session):
+            await _run_sync_db(self.db, self.db.rollback)
+            return
+        await self.db.rollback()
+
+    async def _db_refresh(self, instance: Any) -> None:
+        if isinstance(self.db, Session):
+            await _run_sync_db(self.db, self.db.refresh, instance)
+            return
+        await self.db.refresh(instance)
+
+    async def _db_set_attr(self, instance: Any, attr: str, value: Any) -> None:
+        if isinstance(self.db, Session):
+            await _run_sync_db(self.db, setattr, instance, attr, value)
+            return
+        setattr(instance, attr, value)
+
+    async def _read_client_meta(self, client: Any) -> tuple[str, list[str]]:
+        if isinstance(self.db, Session):
+            return await _run_sync_db(
+                self.db,
+                lambda: (str(client.client_id), list(client.grant_types or [])),
+            )
+        return str(client.client_id), list(client.grant_types or [])
+
+    async def _resolve_principal(
+        self,
+        lookup_principal: PrincipalLookupFn,
+        user_id: str,
+    ) -> OAuthPrincipal | None:
+        lookup_fn = cast(
+            Callable[
+                [DbSession, str],
+                OAuthPrincipal | None | Awaitable[OAuthPrincipal | None],
+            ],
+            lookup_principal,
+        )
+        if isinstance(self.db, Session):
+            result = await _run_sync_db(self.db, lookup_fn, self.db, user_id)
+        else:
+            result = lookup_fn(self.db, user_id)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     # ------------------------------------------------------------------
     # Dynamic Client Registration (RFC 7591)
@@ -444,20 +612,20 @@ class OAuthService:
             created_at=now,
             updated_at=now,
         )
-        self.db.add(client)
-        await self.db.commit()
+        await self._db_add(client)
+        await self._db_commit()
 
         return ClientRegistrationResponse(
-            client_id=client.client_id,
+            client_id=client_id,
             client_id_issued_at=int(now.timestamp()),
             client_secret=plaintext_secret,
             client_secret_expires_at=0 if plaintext_secret is not None else None,
-            client_name=client.client_name,
-            redirect_uris=list(client.redirect_uris),
-            grant_types=list(client.grant_types),
-            response_types=list(client.response_types),
-            token_endpoint_auth_method=client.token_endpoint_auth_method,
-            scope=" ".join(client.scopes),
+            client_name=client_name,
+            redirect_uris=list(redirect_uris),
+            grant_types=list(grant_types),
+            response_types=list(response_types),
+            token_endpoint_auth_method=raw_auth_method,
+            scope=" ".join(scopes),
         )
 
     # ------------------------------------------------------------------
@@ -487,7 +655,7 @@ class OAuthService:
             raise OAuthProtocolError(
                 "invalid_request", "Missing client_id parameter"
             )
-        client = await self.db.scalar(
+        client = await self._db_scalar(
             select(self.models.client).where(
                 self.models.client.client_id == client_id,
                 self.models.client.is_active.is_(True),
@@ -603,15 +771,15 @@ class OAuthService:
             consumed_at=None,
             created_at=now,
         )
-        self.db.add(auth_req)
-        await self.db.commit()
+        await self._db_add(auth_req)
+        await self._db_commit()
         return auth_req, None
 
     async def preview_authorization_request(
         self, request_id: str
     ) -> OAuthAuthorizePreviewResponse:
         """Load an unconsumed, unexpired authorization request for consent UI."""
-        auth_req = await self.db.get(self.models.auth_request, request_id)
+        auth_req = await self._db_get(self.models.auth_request, request_id)
         if auth_req is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -629,7 +797,7 @@ class OAuthService:
                 status_code=status.HTTP_410_GONE,
                 detail="Authorization request has expired",
             )
-        client = await self.db.scalar(
+        client = await self._db_scalar(
             select(self.models.client).where(
                 self.models.client.client_id == auth_req.client_id,
                 self.models.client.is_active.is_(True),
@@ -663,7 +831,7 @@ class OAuthService:
         payload: OAuthAuthorizeDecisionRequest,
     ) -> OAuthAuthorizeDecisionResponse:
         """Atomically consume a consent ticket and return the client redirect URL."""
-        auth_req = await self.db.get(self.models.auth_request, payload.request_id)
+        auth_req = await self._db_get(self.models.auth_request, payload.request_id)
         if auth_req is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -682,7 +850,7 @@ class OAuthService:
                 detail="Authorization request has expired",
             )
 
-        client = await self.db.scalar(
+        client = await self._db_scalar(
             select(self.models.client).where(
                 self.models.client.client_id == auth_req.client_id,
                 self.models.client.is_active.is_(True),
@@ -693,6 +861,14 @@ class OAuthService:
                 status_code=status.HTTP_410_GONE,
                 detail="OAuth client is no longer active",
             )
+
+        auth_req_id: str = auth_req.id
+        auth_req_client_id: str = auth_req.client_id
+        auth_req_redirect_uri: str = auth_req.redirect_uri
+        auth_req_state: str | None = auth_req.state
+        auth_req_resource: str | None = auth_req.resource
+        auth_req_code_challenge: str | None = auth_req.code_challenge
+        auth_req_code_challenge_method: str | None = auth_req.code_challenge_method
 
         approved_scopes: list[str] = []
         if payload.decision == "approve":
@@ -715,10 +891,10 @@ class OAuthService:
                 )
 
         # Atomic single-use consumption prevents double-submit races.
-        consumed_id = await self.db.scalar(
+        consumed_id = await self._db_scalar(
             update(self.models.auth_request)
             .where(
-                self.models.auth_request.id == auth_req.id,
+                self.models.auth_request.id == auth_req_id,
                 self.models.auth_request.consumed_at.is_(None),
                 self.models.auth_request.expires_at > now,
             )
@@ -727,23 +903,23 @@ class OAuthService:
             .execution_options(synchronize_session=False)
         )
         if consumed_id is None:
-            await self.db.rollback()
+            await self._db_rollback()
             raise HTTPException(
                 status_code=status.HTTP_410_GONE,
                 detail="Authorization request has already been used or expired",
             )
 
         if payload.decision == "deny":
-            await self.db.commit()
+            await self._db_commit()
             params: dict[str, str] = {
                 "error": "access_denied",
                 "error_description": "User denied the authorization request",
                 "iss": origin,
             }
-            if auth_req.state is not None:
-                params["state"] = auth_req.state
+            if auth_req_state is not None:
+                params["state"] = auth_req_state
             return OAuthAuthorizeDecisionResponse(
-                redirect_to=append_query_params(auth_req.redirect_uri, params)
+                redirect_to=append_query_params(auth_req_redirect_uri, params)
             )
 
         plaintext_code, _, code_hash = generate_prefixed_token(
@@ -752,29 +928,29 @@ class OAuthService:
         )
         auth_code = self.models.authorization_code(
             code_hash=code_hash,
-            client_id=auth_req.client_id,
+            client_id=auth_req_client_id,
             user_id=user_id,
             grant_id=None,
-            redirect_uri=auth_req.redirect_uri,
+            redirect_uri=auth_req_redirect_uri,
             scopes=approved_scopes,
-            resource=auth_req.resource,
-            code_challenge=auth_req.code_challenge,
-            code_challenge_method=auth_req.code_challenge_method,
+            resource=auth_req_resource,
+            code_challenge=auth_req_code_challenge,
+            code_challenge_method=auth_req_code_challenge_method,
             expires_at=now + timedelta(seconds=self.settings.auth_code_ttl_seconds),
             used_at=None,
             created_at=now,
         )
-        self.db.add(auth_code)
-        await self.db.commit()
+        await self._db_add(auth_code)
+        await self._db_commit()
 
         callback_params: dict[str, str] = {
             "code": plaintext_code,
             "iss": origin,
         }
-        if auth_req.state is not None:
-            callback_params["state"] = auth_req.state
+        if auth_req_state is not None:
+            callback_params["state"] = auth_req_state
         return OAuthAuthorizeDecisionResponse(
-            redirect_to=append_query_params(auth_req.redirect_uri, callback_params)
+            redirect_to=append_query_params(auth_req_redirect_uri, callback_params)
         )
 
     # ------------------------------------------------------------------
@@ -823,7 +999,7 @@ class OAuthService:
                 headers=auth_error_headers,
             )
 
-        client = await self.db.scalar(
+        client = await self._db_scalar(
             select(self.models.client).where(
                 self.models.client.client_id == client_id,
                 self.models.client.is_active.is_(True),
@@ -870,19 +1046,26 @@ class OAuthService:
     ) -> None:
         """Lazily prune long-expired consent tickets and auth codes."""
         cutoff = now - timedelta(hours=retention_hours)
-        await self.db.execute(
-            delete(self.models.auth_request).where(
-                self.models.auth_request.expires_at < cutoff
-            )
+        delete_requests = delete(self.models.auth_request).where(
+            self.models.auth_request.expires_at < cutoff
         )
-        await self.db.execute(
-            delete(self.models.authorization_code).where(
-                self.models.authorization_code.expires_at < cutoff
-            )
+        delete_codes = delete(self.models.authorization_code).where(
+            self.models.authorization_code.expires_at < cutoff
         )
+        if isinstance(self.db, Session):
+            db = self.db
+
+            def _sync_prune() -> None:
+                db.execute(delete_requests)
+                db.execute(delete_codes)
+
+            await _run_sync_db(db, _sync_prune)
+            return
+        await self.db.execute(delete_requests)
+        await self.db.execute(delete_codes)
 
     async def _revoke_grant_and_tokens(self, grant_id: str, now: datetime) -> None:
-        await self.db.execute(
+        revoke_grant = (
             update(self.models.grant)
             .where(
                 self.models.grant.id == grant_id,
@@ -890,7 +1073,7 @@ class OAuthService:
             )
             .values(revoked_at=now)
         )
-        await self.db.execute(
+        revoke_tokens = (
             update(self.models.token)
             .where(
                 self.models.token.grant_id == grant_id,
@@ -898,6 +1081,17 @@ class OAuthService:
             )
             .values(revoked_at=now)
         )
+        if isinstance(self.db, Session):
+            db = self.db
+
+            def _sync_revoke() -> None:
+                db.execute(revoke_grant)
+                db.execute(revoke_tokens)
+
+            await _run_sync_db(db, _sync_revoke)
+            return
+        await self.db.execute(revoke_grant)
+        await self.db.execute(revoke_tokens)
 
     async def _issue_token_pair(
         self,
@@ -915,34 +1109,29 @@ class OAuthService:
             self.settings.refresh_token_prefix,
             prefix_length=self.settings.token_prefix_length,
         )
-        self.db.add(
-            self.models.token(
-                grant_id=grant.id,
-                token_type="access",
-                token_hash=access_hash,
-                token_prefix=access_prefix,
-                scopes=effective_scopes,
-                expires_at=now
-                + timedelta(seconds=self.settings.access_token_ttl_seconds),
-                rotated_at=None,
-                revoked_at=None,
-                created_at=now,
-            )
+        access_row = self.models.token(
+            grant_id=grant.id,
+            token_type="access",
+            token_hash=access_hash,
+            token_prefix=access_prefix,
+            scopes=effective_scopes,
+            expires_at=now + timedelta(seconds=self.settings.access_token_ttl_seconds),
+            rotated_at=None,
+            revoked_at=None,
+            created_at=now,
         )
-        self.db.add(
-            self.models.token(
-                grant_id=grant.id,
-                token_type="refresh",
-                token_hash=refresh_hash,
-                token_prefix=refresh_prefix,
-                scopes=None,
-                expires_at=now
-                + timedelta(seconds=self.settings.refresh_token_ttl_seconds),
-                rotated_at=None,
-                revoked_at=None,
-                created_at=now,
-            )
+        refresh_row = self.models.token(
+            grant_id=grant.id,
+            token_type="refresh",
+            token_hash=refresh_hash,
+            token_prefix=refresh_prefix,
+            scopes=None,
+            expires_at=now + timedelta(seconds=self.settings.refresh_token_ttl_seconds),
+            rotated_at=None,
+            revoked_at=None,
+            created_at=now,
         )
+        await self._db_add(access_row, refresh_row)
         return OAuthTokenResponse(
             access_token=access_plain,
             token_type="Bearer",
@@ -963,7 +1152,8 @@ class OAuthService:
         lookup_principal: PrincipalLookupFn,
     ) -> OAuthTokenResponse:
         """Exchange a single-use authorization code for access + refresh tokens."""
-        if "authorization_code" not in (client.grant_types or []):
+        client_id, client_grant_types = await self._read_client_meta(client)
+        if "authorization_code" not in client_grant_types:
             raise OAuthProtocolError(
                 "unauthorized_client",
                 "Client is not authorized for authorization_code grant",
@@ -974,22 +1164,27 @@ class OAuthService:
                 "code and redirect_uri are required",
             )
 
-        code_row = await self.db.scalar(
+        code_row = await self._db_scalar(
             select(self.models.authorization_code).where(
                 self.models.authorization_code.code_hash == hash_secret(code)
             )
         )
-        if code_row is None or code_row.client_id != client.client_id:
+        if code_row is None or code_row.client_id != client_id:
             raise OAuthProtocolError(
                 "invalid_grant", "Invalid authorization code"
             )
 
+        code_row_id: str = code_row.id
+        code_row_user_id: str = code_row.user_id
+        code_row_scopes = list(code_row.scopes or [])
+        code_row_grant_id: str | None = code_row.grant_id
+
         now = datetime.now(UTC)
         if code_row.used_at is not None:
             # RFC 6749 §4.1.2 / OAuth 2.1: revoke the grant issued on code replay.
-            if code_row.grant_id is not None:
-                await self._revoke_grant_and_tokens(code_row.grant_id, now)
-                await self.db.commit()
+            if code_row_grant_id is not None:
+                await self._revoke_grant_and_tokens(code_row_grant_id, now)
+                await self._db_commit()
             raise OAuthProtocolError(
                 "invalid_grant", "Authorization code has already been used"
             )
@@ -1038,17 +1233,17 @@ class OAuthService:
                 )
             bound_resource = normalized_res
 
-        principal = await lookup_principal(self.db, code_row.user_id)
+        principal = await self._resolve_principal(lookup_principal, code_row_user_id)
         if principal is None or not principal.is_active or not principal.is_member:
             raise OAuthProtocolError(
                 "invalid_grant", "Authorizing user account is inactive or unauthorized"
             )
 
         # Atomic single-use update guards against concurrent code redemption races.
-        consumed_id = await self.db.scalar(
+        consumed_id = await self._db_scalar(
             update(self.models.authorization_code)
             .where(
-                self.models.authorization_code.id == code_row.id,
+                self.models.authorization_code.id == code_row_id,
                 self.models.authorization_code.used_at.is_(None),
                 self.models.authorization_code.expires_at > now,
             )
@@ -1057,35 +1252,35 @@ class OAuthService:
             .execution_options(synchronize_session=False)
         )
         if consumed_id is None:
-            await self.db.rollback()
-            fresh = await self.db.get(self.models.authorization_code, code_row.id)
+            await self._db_rollback()
+            fresh = await self._db_get(self.models.authorization_code, code_row_id)
             if fresh is not None and fresh.grant_id is not None:
                 await self._revoke_grant_and_tokens(fresh.grant_id, now)
-                await self.db.commit()
+                await self._db_commit()
             raise OAuthProtocolError(
                 "invalid_grant", "Authorization code has already been used"
             )
 
         grant = self.models.grant(
-            user_id=code_row.user_id,
-            client_id=client.client_id,
-            scopes=list(code_row.scopes or []),
+            user_id=code_row_user_id,
+            client_id=client_id,
+            scopes=code_row_scopes,
             resource=bound_resource,
             last_used_at=now,
             revoked_at=None,
             created_at=now,
         )
-        self.db.add(grant)
-        await self.db.flush()
+        await self._db_add(grant)
+        await self._db_flush()
 
-        await self.db.execute(
+        await self._db_execute(
             update(self.models.authorization_code)
-            .where(self.models.authorization_code.id == code_row.id)
+            .where(self.models.authorization_code.id == code_row_id)
             .values(grant_id=grant.id)
             .execution_options(synchronize_session=False)
         )
         response = await self._issue_token_pair(grant=grant, now=now)
-        await self.db.commit()
+        await self._db_commit()
         return response
 
     async def refresh_access_token(
@@ -1099,7 +1294,8 @@ class OAuthService:
         lookup_principal: PrincipalLookupFn,
     ) -> OAuthTokenResponse:
         """Rotate a refresh token atomically with full-grant reuse detection."""
-        if "refresh_token" not in (client.grant_types or []):
+        client_id, client_grant_types = await self._read_client_meta(client)
+        if "refresh_token" not in client_grant_types:
             raise OAuthProtocolError(
                 "unauthorized_client",
                 "Client is not authorized for refresh_token grant",
@@ -1109,7 +1305,7 @@ class OAuthService:
                 "invalid_request", "refresh_token is required"
             )
 
-        token_row = await self.db.scalar(
+        token_row = await self._db_scalar(
             select(self.models.token).where(
                 self.models.token.token_hash == hash_secret(refresh_token),
                 self.models.token.token_type == "refresh",
@@ -1118,16 +1314,20 @@ class OAuthService:
         if token_row is None:
             raise OAuthProtocolError("invalid_grant", "Invalid refresh token")
 
-        grant = await self.db.get(self.models.grant, token_row.grant_id)
+        token_row_id: str = token_row.id
+        grant = await self._db_get(self.models.grant, token_row.grant_id)
         # Verify owning client BEFORE touching rotation or revocation state!
-        if grant is None or grant.client_id != client.client_id:
+        if grant is None or grant.client_id != client_id:
             raise OAuthProtocolError("invalid_grant", "Invalid refresh token")
+
+        grant_id: str = grant.id
+        grant_user_id: str = grant.user_id
 
         now = datetime.now(UTC)
         if token_row.rotated_at is not None:
             # Refresh token reuse detected -> revoke entire grant and all tokens.
-            await self._revoke_grant_and_tokens(grant.id, now)
-            await self.db.commit()
+            await self._revoke_grant_and_tokens(grant_id, now)
+            await self._db_commit()
             raise OAuthProtocolError(
                 "invalid_grant",
                 "Refresh token reuse detected; authorization grant revoked",
@@ -1169,17 +1369,17 @@ class OAuthService:
         else:
             effective_scopes = grant_scopes
 
-        principal = await lookup_principal(self.db, grant.user_id)
+        principal = await self._resolve_principal(lookup_principal, grant_user_id)
         if principal is None or not principal.is_active or not principal.is_member:
             raise OAuthProtocolError(
                 "invalid_grant", "User account is inactive or unauthorized"
             )
 
         # Atomic single-use rotation prevents concurrent refresh races.
-        rotated_id = await self.db.scalar(
+        rotated_id = await self._db_scalar(
             update(self.models.token)
             .where(
-                self.models.token.id == token_row.id,
+                self.models.token.id == token_row_id,
                 self.models.token.rotated_at.is_(None),
                 self.models.token.revoked_at.is_(None),
                 self.models.token.expires_at > now,
@@ -1189,19 +1389,19 @@ class OAuthService:
             .execution_options(synchronize_session=False)
         )
         if rotated_id is None:
-            await self.db.rollback()
-            await self._revoke_grant_and_tokens(grant.id, now)
-            await self.db.commit()
+            await self._db_rollback()
+            await self._revoke_grant_and_tokens(grant_id, now)
+            await self._db_commit()
             raise OAuthProtocolError(
                 "invalid_grant",
                 "Refresh token reuse detected; authorization grant revoked",
             )
 
-        grant.last_used_at = now
+        await self._db_set_attr(grant, "last_used_at", now)
         response = await self._issue_token_pair(
             grant=grant, now=now, scopes=effective_scopes
         )
-        await self.db.commit()
+        await self._db_commit()
         return response
 
     async def revoke_token(
@@ -1215,18 +1415,19 @@ class OAuthService:
             raise OAuthProtocolError(
                 "invalid_request", "Missing token parameter"
             )
-        token_row = await self.db.scalar(
+        client_id, _ = await self._read_client_meta(client)
+        token_row = await self._db_scalar(
             select(self.models.token).where(
                 self.models.token.token_hash == hash_secret(token)
             )
         )
         if token_row is None:
             return
-        grant = await self.db.get(self.models.grant, token_row.grant_id)
-        if grant is None or grant.client_id != client.client_id:
+        grant = await self._db_get(self.models.grant, token_row.grant_id)
+        if grant is None or grant.client_id != client_id:
             return
         await self._revoke_grant_and_tokens(grant.id, datetime.now(UTC))
-        await self.db.commit()
+        await self._db_commit()
 
     # ------------------------------------------------------------------
     # Bearer Access Token Verification
@@ -1241,23 +1442,21 @@ class OAuthService:
         inactive-client tokens. Host app is responsible for checking user active
         status and RBAC membership.
         """
-        row = (
-            await self.db.execute(
-                select(self.models.token, self.models.grant, self.models.client)
-                .join(
-                    self.models.grant,
-                    self.models.token.grant_id == self.models.grant.id,
-                )
-                .join(
-                    self.models.client,
-                    self.models.grant.client_id == self.models.client.client_id,
-                )
-                .where(
-                    self.models.token.token_hash == hash_secret(raw_token),
-                    self.models.token.token_type == "access",
-                )
+        row = await self._db_execute_first(
+            select(self.models.token, self.models.grant, self.models.client)
+            .join(
+                self.models.grant,
+                self.models.token.grant_id == self.models.grant.id,
             )
-        ).first()
+            .join(
+                self.models.client,
+                self.models.grant.client_id == self.models.client.client_id,
+            )
+            .where(
+                self.models.token.token_hash == hash_secret(raw_token),
+                self.models.token.token_type == "access",
+            )
+        )
         now = datetime.now(UTC)
         if row is None:
             raise HTTPException(
@@ -1287,6 +1486,13 @@ class OAuthService:
                 detail="OAuth client is inactive",
             )
 
+        # Snapshot fields before optional commit so expire_on_commit=True never
+        # triggers a lazy SELECT on the event loop thread.
+        user_id: str = grant.user_id
+        effective_scopes = frozenset(
+            token_row.scopes if token_row.scopes is not None else (grant.scopes or [])
+        )
+
         # Throttle grant.last_used_at writes to avoid write amplification on MCP reads.
         last_used = _normalize_utc(grant.last_used_at)
         if (
@@ -1294,13 +1500,10 @@ class OAuthService:
             or (now - last_used).total_seconds()
             >= self.settings.last_used_min_interval_seconds
         ):
-            grant.last_used_at = now
-            await self.db.commit()
+            await self._db_set_attr(grant, "last_used_at", now)
+            await self._db_commit()
 
-        effective_scopes = (
-            token_row.scopes if token_row.scopes is not None else (grant.scopes or [])
-        )
-        return grant.user_id, frozenset(effective_scopes)
+        return user_id, effective_scopes
 
     # ------------------------------------------------------------------
     # User Grant Management
@@ -1321,7 +1524,7 @@ class OAuthService:
             .where(self.models.grant.user_id == user_id)
             .order_by(self.models.grant.created_at.desc())
         )
-        rows = (await self.db.execute(stmt)).all()
+        rows = await self._db_execute_all(stmt)
         results: list[OAuthGrantResponse] = []
         for raw_grant, client_name, is_dynamic in rows:
             grant = cast(Any, raw_grant)
@@ -1341,7 +1544,7 @@ class OAuthService:
 
     async def revoke_user_grant(self, *, user_id: str, grant_id: str) -> None:
         """Revoke a user-owned grant and all its tokens (404 if not owned)."""
-        grant = await self.db.scalar(
+        grant = await self._db_scalar(
             select(self.models.grant).where(
                 self.models.grant.id == grant_id,
                 self.models.grant.user_id == user_id,
@@ -1353,7 +1556,7 @@ class OAuthService:
                 detail="OAuth grant not found",
             )
         await self._revoke_grant_and_tokens(grant.id, datetime.now(UTC))
-        await self.db.commit()
+        await self._db_commit()
 
     # ------------------------------------------------------------------
     # Admin Static Client Management & User Governance Hooks
@@ -1361,14 +1564,8 @@ class OAuthService:
 
     async def list_admin_clients(self) -> list[OAuthAdminClientResponse]:
         """List all registered OAuth clients (static and dynamic), newest first."""
-        clients: list[Any] = list(
-            (
-                await self.db.scalars(
-                    select(self.models.client).order_by(
-                        self.models.client.created_at.desc()
-                    )
-                )
-            ).all()
+        clients = await self._db_scalars_all(
+            select(self.models.client).order_by(self.models.client.created_at.desc())
         )
         return [OAuthAdminClientResponse.model_validate(c) for c in clients]
 
@@ -1434,9 +1631,9 @@ class OAuthService:
             created_at=now,
             updated_at=now,
         )
-        self.db.add(client)
-        await self.db.commit()
-        await self.db.refresh(client)
+        await self._db_add(client)
+        await self._db_commit()
+        await self._db_refresh(client)
 
         return OAuthAdminClientCreatedResponse.model_validate(client).model_copy(
             update={"client_secret": plaintext_secret}
@@ -1444,7 +1641,7 @@ class OAuthService:
 
     async def deactivate_admin_client(self, client_id: str) -> None:
         """Deactivate a registered OAuth client and revoke all its grants and tokens."""
-        client = await self.db.scalar(
+        client = await self._db_scalar(
             select(self.models.client).where(
                 self.models.client.client_id == client_id
             )
@@ -1455,19 +1652,19 @@ class OAuthService:
                 detail="OAuth client not found",
             )
         now = datetime.now(UTC)
-        client.is_active = False
+        target_client_id: str = client.client_id
         grant_ids_subq = select(self.models.grant.id).where(
-            self.models.grant.client_id == client.client_id
+            self.models.grant.client_id == target_client_id
         )
-        await self.db.execute(
+        revoke_grants = (
             update(self.models.grant)
             .where(
-                self.models.grant.client_id == client.client_id,
+                self.models.grant.client_id == target_client_id,
                 self.models.grant.revoked_at.is_(None),
             )
             .values(revoked_at=now)
         )
-        await self.db.execute(
+        revoke_tokens = (
             update(self.models.token)
             .where(
                 self.models.token.grant_id.in_(grant_ids_subq),
@@ -1475,17 +1672,79 @@ class OAuthService:
             )
             .values(revoked_at=now)
         )
+        if isinstance(self.db, Session):
+            db = self.db
+
+            def _sync_deactivate() -> None:
+                client.is_active = False
+                db.execute(revoke_grants)
+                db.execute(revoke_tokens)
+                prev_expire = db.expire_on_commit
+                db.expire_on_commit = False
+                try:
+                    db.commit()
+                finally:
+                    db.expire_on_commit = prev_expire
+
+            await _run_sync_db(db, _sync_deactivate)
+            return
+
+        client.is_active = False
+        await self.db.execute(revoke_grants)
+        await self.db.execute(revoke_tokens)
         await self.db.commit()
 
 
+def revoke_all_user_grants_sync(
+    db: Session,
+    user_id: str,
+    *,
+    models: OAuthModels,
+    now: datetime | None = None,
+) -> int:
+    """Synchronously revoke all active OAuth grants and tokens (caller commits)."""
+    ts = now or datetime.now(UTC)
+    grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
+    revoked_grant_ids = list(
+        db.scalars(
+            update(models.grant)
+            .where(
+                models.grant.user_id == user_id,
+                models.grant.revoked_at.is_(None),
+            )
+            .values(revoked_at=ts)
+            .returning(models.grant.id)
+        ).all()
+    )
+    db.execute(
+        update(models.token)
+        .where(
+            models.token.grant_id.in_(grant_ids_subq),
+            models.token.revoked_at.is_(None),
+        )
+        .values(revoked_at=ts)
+    )
+    return len(revoked_grant_ids)
+
+
 async def revoke_all_user_grants(
-    db: AsyncSession,
+    db: DbSession,
     user_id: str,
     *,
     models: OAuthModels,
     now: datetime | None = None,
 ) -> int:
     """Revoke all active OAuth grants and tokens for a user (caller commits)."""
+    if isinstance(db, Session):
+        return await _run_sync_db(
+            db,
+            revoke_all_user_grants_sync,
+            db,
+            user_id,
+            models=models,
+            now=now,
+        )
+
     ts = now or datetime.now(UTC)
     grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
     revoked_grant_ids = (
@@ -1510,13 +1769,45 @@ async def revoke_all_user_grants(
     return len(revoked_grant_ids)
 
 
+def cleanup_user_oauth_records_sync(
+    db: Session,
+    user_id: str,
+    *,
+    models: OAuthModels,
+) -> None:
+    """Synchronously remove all OAuth records owned by a user (caller commits)."""
+    grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
+    db.execute(delete(models.token).where(models.token.grant_id.in_(grant_ids_subq)))
+    db.execute(
+        delete(models.authorization_code).where(
+            models.authorization_code.user_id == user_id
+        )
+    )
+    db.execute(delete(models.grant).where(models.grant.user_id == user_id))
+    db.execute(
+        update(models.client)
+        .where(models.client.created_by_user_id == user_id)
+        .values(created_by_user_id=None)
+    )
+
+
 async def cleanup_user_oauth_records(
-    db: AsyncSession,
+    db: DbSession,
     user_id: str,
     *,
     models: OAuthModels,
 ) -> None:
     """Explicitly remove all OAuth records owned by a user before user deletion."""
+    if isinstance(db, Session):
+        await _run_sync_db(
+            db,
+            cleanup_user_oauth_records_sync,
+            db,
+            user_id,
+            models=models,
+        )
+        return
+
     grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
     await db.execute(
         delete(models.token).where(models.token.grant_id.in_(grant_ids_subq))

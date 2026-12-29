@@ -31,8 +31,15 @@ def create_oauth_models(
     base: type[DeclarativeBase],
     *,
     user_fk: str = "users.id",
+    user_id_length: int = 36,
 ) -> OAuthModels:
     """Bind the 5 OAuth 2.1 ORM models to a host SQLAlchemy ``DeclarativeBase``."""
+    if (
+        isinstance(user_id_length, bool)
+        or not isinstance(user_id_length, int)
+        or user_id_length < 1
+    ):
+        raise ValueError("user_id_length must be a positive integer (>= 1)")
 
     class OAuthClient(base):  # type: ignore[valid-type,misc]
         """Registered OAuth 2.1 client (dynamic RFC 7591 or static admin)."""
@@ -69,7 +76,7 @@ def create_oauth_models(
             Boolean, nullable=False, default=True, server_default=sa.true()
         )
         created_by_user_id: Mapped[str | None] = mapped_column(
-            String(36),
+            String(user_id_length),
             ForeignKey(user_fk, ondelete="SET NULL"),
             index=True,
             nullable=True,
@@ -126,7 +133,7 @@ def create_oauth_models(
             String(36), primary_key=True, default=lambda: str(uuid.uuid4())
         )
         user_id: Mapped[str] = mapped_column(
-            String(36),
+            String(user_id_length),
             ForeignKey(user_fk, ondelete="CASCADE"),
             index=True,
             nullable=False,
@@ -168,7 +175,7 @@ def create_oauth_models(
             nullable=False,
         )
         user_id: Mapped[str] = mapped_column(
-            String(36),
+            String(user_id_length),
             ForeignKey(user_fk, ondelete="CASCADE"),
             index=True,
             nullable=False,
