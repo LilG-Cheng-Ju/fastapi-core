@@ -1,28 +1,120 @@
 """Core OAuth 2.1 authorization server engine (decoupled from host domains)."""
 
-import base64
-import hashlib
 import inspect
-import re
 import secrets
-import threading
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Any, TypeVar, cast
-from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
+from typing import Any, cast
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
-from fastapi.responses import JSONResponse
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
+from fastapi_core.oauth._crypto import (
+    _PKCE_CHALLENGE_RE as _PKCE_CHALLENGE_RE,
+)
+from fastapi_core.oauth._crypto import (
+    _PKCE_VERIFIER_RE as _PKCE_VERIFIER_RE,
+)
+from fastapi_core.oauth._crypto import (
+    compute_pkce_s256 as compute_pkce_s256,
+)
+from fastapi_core.oauth._crypto import (
+    generate_prefixed_token as generate_prefixed_token,
+)
+from fastapi_core.oauth._crypto import (
+    hash_secret as hash_secret,
+)
+from fastapi_core.oauth._crypto import (
+    verify_pkce_s256 as verify_pkce_s256,
+)
+from fastapi_core.oauth._sync import (
+    _SYNC_SESSION_LOCK_INIT as _SYNC_SESSION_LOCK_INIT,
+)
+from fastapi_core.oauth._sync import (
+    _SYNC_SESSION_LOCK_KEY as _SYNC_SESSION_LOCK_KEY,
+)
+from fastapi_core.oauth._sync import (
+    _get_sync_session_lock as _get_sync_session_lock,
+)
+from fastapi_core.oauth._sync import (
+    _run_sync_db as _run_sync_db,
+)
+from fastapi_core.oauth._validators import (
+    _CONTROL_CHAR_RE as _CONTROL_CHAR_RE,
+)
+from fastapi_core.oauth._validators import (
+    _IGNORED_STANDARD_SCOPES as _IGNORED_STANDARD_SCOPES,
+)
+from fastapi_core.oauth._validators import (
+    _LOOPBACK_HOSTS as _LOOPBACK_HOSTS,
+)
+from fastapi_core.oauth._validators import (
+    _MAX_CLIENT_NAME_LENGTH as _MAX_CLIENT_NAME_LENGTH,
+)
+from fastapi_core.oauth._validators import (
+    _MAX_REDIRECT_URI_LENGTH as _MAX_REDIRECT_URI_LENGTH,
+)
+from fastapi_core.oauth._validators import (
+    _MAX_REDIRECT_URIS as _MAX_REDIRECT_URIS,
+)
+from fastapi_core.oauth._validators import (
+    _MAX_STATE_LENGTH as _MAX_STATE_LENGTH,
+)
+from fastapi_core.oauth._validators import (
+    _SUPPORTED_AUTH_METHODS as _SUPPORTED_AUTH_METHODS,
+)
+from fastapi_core.oauth._validators import (
+    _SUPPORTED_GRANT_TYPES as _SUPPORTED_GRANT_TYPES,
+)
+from fastapi_core.oauth._validators import (
+    _SUPPORTED_RESPONSE_TYPES as _SUPPORTED_RESPONSE_TYPES,
+)
+from fastapi_core.oauth._validators import (
+    OAuthProtocolError as OAuthProtocolError,
+)
+from fastapi_core.oauth._validators import (
+    _normalize_utc as _normalize_utc,
+)
+from fastapi_core.oauth._validators import (
+    append_query_params as append_query_params,
+)
+from fastapi_core.oauth._validators import (
+    parse_basic_auth_header as parse_basic_auth_header,
+)
+from fastapi_core.oauth._validators import (
+    parse_scope_string as parse_scope_string,
+)
+from fastapi_core.oauth._validators import (
+    redirect_uri_matches as redirect_uri_matches,
+)
+from fastapi_core.oauth._validators import (
+    sanitize_client_name as sanitize_client_name,
+)
+from fastapi_core.oauth._validators import (
+    validate_redirect_uri as validate_redirect_uri,
+)
+from fastapi_core.oauth._validators import (
+    validate_redirect_uris as validate_redirect_uris,
+)
 from fastapi_core.oauth.config import (
     DbSession,
     OAuthPrincipal,
     OAuthSettings,
     PrincipalLookupFn,
+)
+from fastapi_core.oauth.lifecycle import (
+    cleanup_user_oauth_records as cleanup_user_oauth_records,
+)
+from fastapi_core.oauth.lifecycle import (
+    cleanup_user_oauth_records_sync as cleanup_user_oauth_records_sync,
+)
+from fastapi_core.oauth.lifecycle import (
+    revoke_all_user_grants as revoke_all_user_grants,
+)
+from fastapi_core.oauth.lifecycle import (
+    revoke_all_user_grants_sync as revoke_all_user_grants_sync,
 )
 from fastapi_core.oauth.middleware import _build_resource_uri
 from fastapi_core.oauth.models import OAuthModels
@@ -37,336 +129,6 @@ from fastapi_core.oauth.schemas import (
     OAuthGrantResponse,
     OAuthTokenResponse,
 )
-
-_T = TypeVar("_T")
-_SYNC_SESSION_LOCK_KEY = "_fastapi_core_oauth_sync_lock"
-_SYNC_SESSION_LOCK_INIT = threading.Lock()
-
-
-def _get_sync_session_lock(db: Session) -> AbstractContextManager[Any]:
-    """Return a per-Session lock serializing sync SQLAlchemy access across threads."""
-    lock = db.info.get(_SYNC_SESSION_LOCK_KEY)
-    if lock is not None:
-        return cast(AbstractContextManager[Any], lock)
-    with _SYNC_SESSION_LOCK_INIT:
-        lock = db.info.get(_SYNC_SESSION_LOCK_KEY)
-        if lock is None:
-            lock = threading.Lock()
-            db.info[_SYNC_SESSION_LOCK_KEY] = lock
-        return cast(AbstractContextManager[Any], lock)
-
-
-async def _run_sync_db(
-    db: Session,
-    fn: Callable[..., _T],
-    *args: Any,
-    **kwargs: Any,
-) -> _T:
-    """Execute a blocking sync SQLAlchemy call in the threadpool under session lock."""
-    lock = _get_sync_session_lock(db)
-
-    def _locked() -> _T:
-        with lock:
-            return fn(*args, **kwargs)
-
-    return await run_in_threadpool(_locked)
-
-
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-_PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
-_PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-_SUPPORTED_AUTH_METHODS = frozenset(
-    {"none", "client_secret_post", "client_secret_basic"}
-)
-_SUPPORTED_GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
-_SUPPORTED_RESPONSE_TYPES = frozenset({"code"})
-_MAX_REDIRECT_URIS = 10
-_MAX_REDIRECT_URI_LENGTH = 1024
-_MAX_CLIENT_NAME_LENGTH = 160
-# Some OAuth clients and enterprise IdPs issue encrypted state tokens > 1 KB.
-_MAX_STATE_LENGTH = 4096
-
-
-class OAuthProtocolError(Exception):
-    """RFC 6749 / RFC 7591 OAuth error serialized as {"error", "error_description"}."""
-
-    def __init__(
-        self,
-        error: str,
-        error_description: str,
-        *,
-        status_code: int = status.HTTP_400_BAD_REQUEST,
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        super().__init__(error_description)
-        self.error = error
-        self.error_description = error_description
-        self.status_code = status_code
-        self.headers = headers or {}
-
-    def to_json_response(self) -> JSONResponse:
-        headers = {
-            "Cache-Control": "no-store",
-            "Pragma": "no-cache",
-            **self.headers,
-        }
-        return JSONResponse(
-            status_code=self.status_code,
-            content={
-                "error": self.error,
-                "error_description": self.error_description,
-            },
-            headers=headers,
-        )
-
-
-def hash_secret(plaintext: str) -> str:
-    """Return the SHA-256 hex digest of an OAuth secret, code, or token."""
-    return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
-
-
-def generate_prefixed_token(
-    prefix: str, *, num_bytes: int = 32, prefix_length: int = 14
-) -> tuple[str, str, str]:
-    """Generate (plaintext, display_prefix, sha256_hash) with high entropy."""
-    plaintext = f"{prefix}{secrets.token_urlsafe(num_bytes)}"
-    return plaintext, plaintext[:prefix_length], hash_secret(plaintext)
-
-
-def _normalize_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-
-
-def compute_pkce_s256(verifier: str) -> str:
-    """Compute RFC 7636 S256 code_challenge from code_verifier."""
-    digest = hashlib.sha256(verifier.encode("ascii")).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-
-
-def verify_pkce_s256(verifier: str, expected_challenge: str) -> bool:
-    """Validate verifier grammar and constant-time S256 match."""
-    if not _PKCE_VERIFIER_RE.fullmatch(verifier):
-        return False
-    return secrets.compare_digest(compute_pkce_s256(verifier), expected_challenge)
-
-
-def sanitize_client_name(raw: Any, *, default: str | None = None) -> str:
-    """Strip control characters and validate client_name bounds."""
-    if raw is None:
-        if default is not None:
-            return default
-        raise OAuthProtocolError(
-            "invalid_client_metadata", "client_name is required"
-        )
-    if not isinstance(raw, str):
-        raise OAuthProtocolError(
-            "invalid_client_metadata", "client_name must be a string"
-        )
-    cleaned = _CONTROL_CHAR_RE.sub("", raw).strip()
-    if not cleaned:
-        if default is not None:
-            return default
-        raise OAuthProtocolError(
-            "invalid_client_metadata", "client_name cannot be blank"
-        )
-    if len(cleaned) > _MAX_CLIENT_NAME_LENGTH:
-        raise OAuthProtocolError(
-            "invalid_client_metadata",
-            f"client_name must be at most {_MAX_CLIENT_NAME_LENGTH} characters",
-        )
-    return cleaned
-
-
-def validate_redirect_uri(uri: Any) -> str:
-    """Strictly validate redirect URI (HTTPS or loopback HTTP, no fragment/wildcard)."""
-    if not isinstance(uri, str) or not uri:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri must be a non-empty string"
-        )
-    if len(uri) > _MAX_REDIRECT_URI_LENGTH:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri exceeds maximum length"
-        )
-    if _CONTROL_CHAR_RE.search(uri) or any(ch.isspace() for ch in uri):
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri contains invalid characters"
-        )
-    if "*" in uri:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri must not contain wildcards"
-        )
-    if "#" in uri:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri must not contain a fragment"
-        )
-
-    parsed = urlsplit(uri)
-    if parsed.fragment:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri must not contain a fragment"
-        )
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or "@" in parsed.netloc
-    ):
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri must not contain userinfo"
-        )
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uri has an invalid port"
-        ) from exc
-
-    hostname = (parsed.hostname or "").lower()
-    if parsed.scheme == "https":
-        if not hostname:
-            raise OAuthProtocolError(
-                "invalid_redirect_uri", "https redirect_uri requires a host"
-            )
-        return uri
-    if parsed.scheme == "http":
-        if hostname in _LOOPBACK_HOSTS:
-            return uri
-        raise OAuthProtocolError(
-            "invalid_redirect_uri",
-            "http redirect_uri is only allowed for loopback hosts "
-            "(localhost, 127.0.0.1, ::1)",
-        )
-    raise OAuthProtocolError(
-        "invalid_redirect_uri",
-        "redirect_uri must use https:// or loopback http://",
-    )
-
-
-def validate_redirect_uris(raw_uris: Any) -> list[str]:
-    """Validate and deduplicate a non-empty list of redirect URIs (max 10)."""
-    if not isinstance(raw_uris, list) or not raw_uris:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri", "redirect_uris must be a non-empty list"
-        )
-    if len(raw_uris) > _MAX_REDIRECT_URIS:
-        raise OAuthProtocolError(
-            "invalid_redirect_uri",
-            f"At most {_MAX_REDIRECT_URIS} redirect_uris are permitted",
-        )
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for entry in raw_uris:
-        valid = validate_redirect_uri(entry)
-        if valid not in seen:
-            seen.add(valid)
-            deduped.append(valid)
-    return deduped
-
-
-def redirect_uri_matches(candidate: str, registered_uris: list[str]) -> bool:
-    """Match redirect_uri exactly, plus RFC 8252 §7.3 dynamic loopback port matching."""
-    try:
-        validate_redirect_uri(candidate)
-    except OAuthProtocolError:
-        return False
-
-    if candidate in registered_uris:
-        return True
-
-    parsed_cand = urlsplit(candidate)
-    cand_host = (parsed_cand.hostname or "").lower()
-    if parsed_cand.scheme != "http" or cand_host not in _LOOPBACK_HOSTS:
-        return False
-
-    for reg in registered_uris:
-        parsed_reg = urlsplit(reg)
-        reg_host = (parsed_reg.hostname or "").lower()
-        if (
-            parsed_reg.scheme == "http"
-            and reg_host == cand_host
-            and parsed_reg.path == parsed_cand.path
-            and parsed_reg.query == parsed_cand.query
-        ):
-            return True
-    return False
-
-
-def append_query_params(base_uri: str, params: dict[str, str]) -> str:
-    """Append OAuth response parameters to a validated redirect_uri cleanly."""
-    parts = urlsplit(base_uri)
-    query_pairs = parse_qsl(parts.query, keep_blank_values=True)
-    query_pairs.extend(params.items())
-    return urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urlencode(query_pairs), "")
-    )
-
-
-_IGNORED_STANDARD_SCOPES = frozenset({"offline_access", "openid", "profile", "email"})
-
-
-def parse_scope_string(
-    raw_scope: str | None,
-    *,
-    allowed_scopes: tuple[str, ...] | list[str],
-    default_if_empty: bool = True,
-    drop_unknown: bool = False,
-) -> list[str]:
-    """Parse space-separated scopes, ignoring standard OIDC/offline scopes."""
-    allowed_set = set(allowed_scopes)
-    if raw_scope is None:
-        return list(allowed_scopes) if default_if_empty else []
-
-    tokens = [tok for tok in raw_scope.strip().split() if tok]
-    filtered: list[str] = []
-    seen: set[str] = set()
-    for tok in tokens:
-        if tok in _IGNORED_STANDARD_SCOPES:
-            continue
-        if tok not in allowed_set:
-            if drop_unknown:
-                continue
-            raise OAuthProtocolError(
-                "invalid_scope", f"Unsupported scope requested: {tok}"
-            )
-        if tok not in seen:
-            seen.add(tok)
-            filtered.append(tok)
-
-    if not filtered and default_if_empty:
-        return list(allowed_scopes)
-    return filtered
-
-
-def parse_basic_auth_header(auth_header: str) -> tuple[str, str]:
-    """Decode RFC 6749 §2.3.1 HTTP Basic client credentials."""
-    parts = auth_header.split(None, 1)
-    if len(parts) != 2 or parts[0].lower() != "basic":
-        raise OAuthProtocolError(
-            "invalid_client",
-            "Malformed Authorization header",
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            headers={"WWW-Authenticate": 'Basic realm="OAuth"'},
-        )
-    try:
-        decoded = base64.b64decode(parts[1].strip(), validate=True).decode("utf-8")
-    except Exception as exc:
-        raise OAuthProtocolError(
-            "invalid_client",
-            "Invalid Basic authorization encoding",
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            headers={"WWW-Authenticate": 'Basic realm="OAuth"'},
-        ) from exc
-    if ":" not in decoded:
-        raise OAuthProtocolError(
-            "invalid_client",
-            "Invalid Basic authorization credentials",
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            headers={"WWW-Authenticate": 'Basic realm="OAuth"'},
-        )
-    raw_id, raw_secret = decoded.split(":", 1)
-    return unquote_plus(raw_id), unquote_plus(raw_secret)
 
 
 class OAuthService:
@@ -1390,12 +1152,25 @@ class OAuthService:
         )
         if rotated_id is None:
             await self._db_rollback()
-            await self._revoke_grant_and_tokens(grant_id, now)
-            await self._db_commit()
-            raise OAuthProtocolError(
-                "invalid_grant",
-                "Refresh token reuse detected; authorization grant revoked",
-            )
+            fresh = await self._db_get(self.models.token, token_row_id)
+            if fresh is not None and fresh.rotated_at is not None:
+                await self._revoke_grant_and_tokens(grant_id, now)
+                await self._db_commit()
+                raise OAuthProtocolError(
+                    "invalid_grant",
+                    "Refresh token reuse detected; authorization grant revoked",
+                )
+            if fresh is not None and fresh.revoked_at is not None:
+                raise OAuthProtocolError(
+                    "invalid_grant", "Refresh token has been revoked"
+                )
+            if fresh is not None:
+                fresh_expires_at = _normalize_utc(fresh.expires_at)
+                if fresh_expires_at is None or fresh_expires_at <= now:
+                    raise OAuthProtocolError(
+                        "invalid_grant", "Refresh token has expired"
+                    )
+            raise OAuthProtocolError("invalid_grant", "Invalid refresh token")
 
         await self._db_set_attr(grant, "last_used_at", now)
         response = await self._issue_token_pair(
@@ -1693,133 +1468,3 @@ class OAuthService:
         await self.db.execute(revoke_grants)
         await self.db.execute(revoke_tokens)
         await self.db.commit()
-
-
-def revoke_all_user_grants_sync(
-    db: Session,
-    user_id: str,
-    *,
-    models: OAuthModels,
-    now: datetime | None = None,
-) -> int:
-    """Synchronously revoke all active OAuth grants and tokens (caller commits)."""
-    ts = now or datetime.now(UTC)
-    grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
-    revoked_grant_ids = list(
-        db.scalars(
-            update(models.grant)
-            .where(
-                models.grant.user_id == user_id,
-                models.grant.revoked_at.is_(None),
-            )
-            .values(revoked_at=ts)
-            .returning(models.grant.id)
-        ).all()
-    )
-    db.execute(
-        update(models.token)
-        .where(
-            models.token.grant_id.in_(grant_ids_subq),
-            models.token.revoked_at.is_(None),
-        )
-        .values(revoked_at=ts)
-    )
-    return len(revoked_grant_ids)
-
-
-async def revoke_all_user_grants(
-    db: DbSession,
-    user_id: str,
-    *,
-    models: OAuthModels,
-    now: datetime | None = None,
-) -> int:
-    """Revoke all active OAuth grants and tokens for a user (caller commits)."""
-    if isinstance(db, Session):
-        return await _run_sync_db(
-            db,
-            revoke_all_user_grants_sync,
-            db,
-            user_id,
-            models=models,
-            now=now,
-        )
-
-    ts = now or datetime.now(UTC)
-    grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
-    revoked_grant_ids = (
-        await db.scalars(
-            update(models.grant)
-            .where(
-                models.grant.user_id == user_id,
-                models.grant.revoked_at.is_(None),
-            )
-            .values(revoked_at=ts)
-            .returning(models.grant.id)
-        )
-    ).all()
-    await db.execute(
-        update(models.token)
-        .where(
-            models.token.grant_id.in_(grant_ids_subq),
-            models.token.revoked_at.is_(None),
-        )
-        .values(revoked_at=ts)
-    )
-    return len(revoked_grant_ids)
-
-
-def cleanup_user_oauth_records_sync(
-    db: Session,
-    user_id: str,
-    *,
-    models: OAuthModels,
-) -> None:
-    """Synchronously remove all OAuth records owned by a user (caller commits)."""
-    grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
-    db.execute(delete(models.token).where(models.token.grant_id.in_(grant_ids_subq)))
-    db.execute(
-        delete(models.authorization_code).where(
-            models.authorization_code.user_id == user_id
-        )
-    )
-    db.execute(delete(models.grant).where(models.grant.user_id == user_id))
-    db.execute(
-        update(models.client)
-        .where(models.client.created_by_user_id == user_id)
-        .values(created_by_user_id=None)
-    )
-
-
-async def cleanup_user_oauth_records(
-    db: DbSession,
-    user_id: str,
-    *,
-    models: OAuthModels,
-) -> None:
-    """Explicitly remove all OAuth records owned by a user before user deletion."""
-    if isinstance(db, Session):
-        await _run_sync_db(
-            db,
-            cleanup_user_oauth_records_sync,
-            db,
-            user_id,
-            models=models,
-        )
-        return
-
-    grant_ids_subq = select(models.grant.id).where(models.grant.user_id == user_id)
-    await db.execute(
-        delete(models.token).where(models.token.grant_id.in_(grant_ids_subq))
-    )
-    await db.execute(
-        delete(models.authorization_code).where(
-            models.authorization_code.user_id == user_id
-        )
-    )
-    await db.execute(delete(models.grant).where(models.grant.user_id == user_id))
-    await db.execute(
-        update(models.client)
-        .where(models.client.created_by_user_id == user_id)
-        .values(created_by_user_id=None)
-    )

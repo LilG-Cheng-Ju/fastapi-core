@@ -33,6 +33,7 @@ from fastapi_core.oauth import (
     OAuthSettings,
     OAuthWiring,
     PublicOAuthCorsMiddleware,
+    build_bearer_challenge,
     build_public_oauth_cors_paths,
     cleanup_user_oauth_records,
     compute_pkce_s256,
@@ -73,6 +74,7 @@ _EXPECTED_EXPORTS = {
     "create_oauth_routers",
     "PublicOAuthCorsMiddleware",
     "build_public_oauth_cors_paths",
+    "build_bearer_challenge",
 }
 
 
@@ -427,13 +429,54 @@ async def _complete_pkce_grant(
 
 
 def test_oauth_package_is_self_contained_neutral_and_exports_contract() -> None:
+    import fastapi_core.oauth._crypto as oauth_crypto
+    import fastapi_core.oauth._sync as oauth_sync
+    import fastapi_core.oauth._validators as oauth_validators
+    import fastapi_core.oauth.lifecycle as oauth_lifecycle
+    import fastapi_core.oauth.service as oauth_service
+
     assert _EXPECTED_EXPORTS.issubset(set(oauth_pkg.__all__))
     for name in _EXPECTED_EXPORTS:
         assert hasattr(oauth_pkg, name), f"Missing export: {name}"
 
+    # Verify 100% backwards-compatible re-exports from fastapi_core.oauth.service.
+    service_reexports: tuple[tuple[str, Any], ...] = (
+        ("hash_secret", oauth_crypto.hash_secret),
+        ("generate_prefixed_token", oauth_crypto.generate_prefixed_token),
+        ("compute_pkce_s256", oauth_crypto.compute_pkce_s256),
+        ("verify_pkce_s256", oauth_crypto.verify_pkce_s256),
+        ("_PKCE_CHALLENGE_RE", oauth_crypto._PKCE_CHALLENGE_RE),
+        ("_PKCE_VERIFIER_RE", oauth_crypto._PKCE_VERIFIER_RE),
+        ("OAuthProtocolError", oauth_validators.OAuthProtocolError),
+        ("_normalize_utc", oauth_validators._normalize_utc),
+        ("sanitize_client_name", oauth_validators.sanitize_client_name),
+        ("validate_redirect_uri", oauth_validators.validate_redirect_uri),
+        ("validate_redirect_uris", oauth_validators.validate_redirect_uris),
+        ("redirect_uri_matches", oauth_validators.redirect_uri_matches),
+        ("append_query_params", oauth_validators.append_query_params),
+        ("parse_scope_string", oauth_validators.parse_scope_string),
+        ("parse_basic_auth_header", oauth_validators.parse_basic_auth_header),
+        ("_SYNC_SESSION_LOCK_KEY", oauth_sync._SYNC_SESSION_LOCK_KEY),
+        ("_SYNC_SESSION_LOCK_INIT", oauth_sync._SYNC_SESSION_LOCK_INIT),
+        ("_get_sync_session_lock", oauth_sync._get_sync_session_lock),
+        ("_run_sync_db", oauth_sync._run_sync_db),
+        ("revoke_all_user_grants_sync", oauth_lifecycle.revoke_all_user_grants_sync),
+        ("revoke_all_user_grants", oauth_lifecycle.revoke_all_user_grants),
+        (
+            "cleanup_user_oauth_records_sync",
+            oauth_lifecycle.cleanup_user_oauth_records_sync,
+        ),
+        ("cleanup_user_oauth_records", oauth_lifecycle.cleanup_user_oauth_records),
+    )
+    for attr_name, target_obj in service_reexports:
+        assert getattr(oauth_service, attr_name) is target_obj, (
+            f"fastapi_core.oauth.service.{attr_name} mismatch"
+        )
+    assert oauth_service.OAuthService is oauth_pkg.OAuthService
+
     oauth_dir = Path(__file__).resolve().parents[1] / "src" / "fastapi_core" / "oauth"
     py_files = sorted(oauth_dir.glob("*.py"))
-    assert len(py_files) == 7
+    assert len(py_files) == 12
 
     # Construct blocked tokens dynamically so the test file itself stays clean.
     forbidden_patterns = (
@@ -449,6 +492,8 @@ def test_oauth_package_is_self_contained_neutral_and_exports_contract() -> None:
         r"exp" + r"ense",
         r"air" + r"port",
     )
+
+    import sys
 
     for path in py_files:
         source = path.read_text(encoding="utf-8")
@@ -469,6 +514,10 @@ def test_oauth_package_is_self_contained_neutral_and_exports_contract() -> None:
                     assert name != "app" and not name.startswith("app."), (
                         f"{path.name} imports forbidden host module: {name}"
                     )
+                    if path.name == "challenge.py":
+                        assert name.split(".")[0] in sys.stdlib_module_names, (
+                            f"challenge.py must have zero external deps: {name}"
+                        )
             elif isinstance(node, ast.ImportFrom):
                 assert node.level <= 1, (
                     f"{path.name} has relative import escaping oauth"
@@ -482,6 +531,11 @@ def test_oauth_package_is_self_contained_neutral_and_exports_contract() -> None:
                     assert mod != "app" and not mod.startswith("app."), (
                         f"{path.name} imports forbidden host module: from {mod}"
                     )
+                    if path.name == "challenge.py":
+                        assert (
+                            node.level == 0
+                            and mod.split(".")[0] in sys.stdlib_module_names
+                        ), f"challenge.py must have zero external deps: from {mod}"
 
     defaults = OAuthSettings(supported_scopes=("read",))
     assert defaults.frontend_base_url is None
@@ -1932,4 +1986,407 @@ async def test_async_concurrent_code_redemption_and_refresh_rotation_are_atomic(
             ).status_code == 400
     finally:
         await harness.engine.dispose()
+
+
+def test_build_bearer_challenge_formatting_escaping_and_injection_guards() -> None:
+    """Verify RFC 9728 / RFC 6750 Bearer WWW-Authenticate challenge formatting."""
+    # Bare challenge when origin is None or blank and no other parameters are set.
+    assert build_bearer_challenge() == "Bearer"
+    assert build_bearer_challenge(origin=None) == "Bearer"
+    assert build_bearer_challenge(origin="") == "Bearer"
+    assert build_bearer_challenge(origin="   ") == "Bearer"
+    assert build_bearer_challenge(origin="/") == "Bearer"
+    assert build_bearer_challenge(origin=None, error="", scope="  ") == "Bearer"
+
+    # Error without origin.
+    assert (
+        build_bearer_challenge(origin=None, error="invalid_token")
+        == 'Bearer error="invalid_token"'
+    )
+
+    # Default resource_path="/mcp" and trailing-slash normalization.
+    assert (
+        build_bearer_challenge(origin="https://api.example.com")
+        == 'Bearer resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource/mcp"'
+    )
+    assert (
+        build_bearer_challenge(
+            origin="https://api.example.com/",
+            resource_path="/mcp/",
+        )
+        == 'Bearer resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource/mcp"'
+    )
+
+    # Custom nested resource_path, root "/", and whitespace-padded resource_path.
+    assert (
+        build_bearer_challenge(
+            origin="https://api.example.com",
+            resource_path="/v2/custom-mcp/",
+        )
+        == 'Bearer resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource/v2/custom-mcp"'
+    )
+    assert (
+        build_bearer_challenge(
+            origin="https://api.example.com",
+            resource_path=" /mcp ",
+        )
+        == 'Bearer resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource/mcp"'
+    )
+    assert (
+        build_bearer_challenge(
+            origin="https://api.example.com",
+            resource_path="   ",
+        )
+        == 'Bearer resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource"'
+    )
+    assert (
+        build_bearer_challenge(
+            origin="https://api.example.com",
+            resource_path="/",
+        )
+        == 'Bearer resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource"'
+    )
+
+    # All optional parameters included in canonical order.
+    full = build_bearer_challenge(
+        origin="https://api.example.com/",
+        resource_path="/mcp",
+        error="insufficient_scope",
+        error_description="Write scope required",
+        scope="items:write",
+    )
+    assert full == (
+        'Bearer error="insufficient_scope", '
+        'error_description="Write scope required", '
+        'scope="items:write", '
+        'resource_metadata='
+        '"https://api.example.com/.well-known/oauth-protected-resource/mcp"'
+    )
+
+    # RFC 9110 quoted-string escaping for backslashes and double quotes.
+    escaped = build_bearer_challenge(
+        origin=None,
+        error="invalid_token",
+        error_description='Token "abc\\def" rejected',
+        scope='read\\"write',
+    )
+    assert escaped == (
+        'Bearer error="invalid_token", '
+        'error_description="Token \\"abc\\\\def\\" rejected", '
+        'scope="read\\\\\\"write"'
+    )
+
+    # Reject CR, LF, NUL, and other ASCII control characters in every parameter.
+    bad_inputs = (
+        "val\r\nX-Injected: 1",
+        "val\rbad",
+        "val\nbad",
+        "val\x00bad",
+        "val\tbad",
+        "val\x1fbad",
+        "val\x7fbad",
+    )
+    for bad in bad_inputs:
+        with pytest.raises(ValueError, match="origin"):
+            build_bearer_challenge(origin=f"https://api.example.com/{bad}")
+        with pytest.raises(ValueError, match="resource_path"):
+            build_bearer_challenge(origin=None, resource_path=f"/mcp/{bad}")
+        with pytest.raises(ValueError, match="error"):
+            build_bearer_challenge(error=bad)
+        with pytest.raises(ValueError, match="error_description"):
+            build_bearer_challenge(error_description=bad)
+        with pytest.raises(ValueError, match="scope"):
+            build_bearer_challenge(scope=bad)
+
+
+async def test_oauth_wiring_resource_path_consistency_guard_and_overrides() -> None:
+    """Verify runtime guard on OAuthWiring.resource_path vs OAuthSettings."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    _enable_sqlite_foreign_keys(engine)
+    async with engine.begin() as conn:
+        await conn.run_sync(_TestBase.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def _get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with session_factory() as session:
+            yield session
+
+    def _owner_principal() -> OAuthPrincipal:
+        return OAuthPrincipal(
+            user_id="user-owner",
+            is_active=True,
+            is_member=True,
+            is_admin=True,
+        )
+
+    def _noop_limit() -> None:
+        return None
+
+    async def _lookup(db: AsyncSession, user_id: str) -> OAuthPrincipal | None:
+        return _owner_principal()
+
+    try:
+        # 1. Mismatched resource_path raises RuntimeError across all three routers.
+        mismatched_settings = OAuthSettings(
+            supported_scopes=_TEST_SCOPES,
+            frontend_base_url="https://app.example",
+            resource_path="/custom-mcp",
+            resource_name="Mismatched MCP",
+        )
+
+        def _get_mismatched_settings() -> OAuthSettings:
+            return mismatched_settings
+
+        mismatch_wiring = OAuthWiring(
+            models=_TEST_MODELS,
+            get_db=_get_db,
+            get_oauth_settings=_get_mismatched_settings,
+            require_consent_user=_owner_principal,
+            require_admin_user=_owner_principal,
+            lookup_principal=_lookup,
+            resolve_public_origin=_resolve_origin,
+            rate_limit_discovery=_noop_limit,
+            rate_limit_register=_noop_limit,
+            rate_limit_authorize=_noop_limit,
+            rate_limit_token=_noop_limit,
+            resource_path="/mcp",
+        )
+        mismatch_routers = create_oauth_routers(mismatch_wiring)
+        mismatch_app = FastAPI()
+        mismatch_app.include_router(mismatch_routers.public_router)
+        mismatch_app.include_router(mismatch_routers.api_router, prefix="/api/v1")
+        mismatch_app.include_router(mismatch_routers.admin_router, prefix="/api/v1")
+
+        expected_msg = (
+            "OAuth resource_path mismatch: "
+            "OAuthWiring.resource_path='/mcp' != "
+            "OAuthSettings.resource_path='/custom-mcp'"
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=mismatch_app), base_url="http://test"
+        ) as client:
+            for path in (
+                "/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-authorization-server",
+                "/api/v1/oauth/grants",
+                "/api/v1/admin/oauth/clients",
+            ):
+                with pytest.raises(RuntimeError, match=re.escape(expected_msg)):
+                    await client.get(path)
+
+        # 2. Normalized-equivalent paths ("/mcp/" vs "/mcp") pass & overrides work.
+        base_settings = OAuthSettings(
+            supported_scopes=_TEST_SCOPES,
+            frontend_base_url="https://app.example",
+            resource_path="/mcp",
+            resource_name="Original MCP",
+        )
+
+        def _get_base_settings() -> OAuthSettings:
+            return base_settings
+
+        ok_wiring = OAuthWiring(
+            models=_TEST_MODELS,
+            get_db=_get_db,
+            get_oauth_settings=_get_base_settings,
+            require_consent_user=_owner_principal,
+            require_admin_user=_owner_principal,
+            lookup_principal=_lookup,
+            resolve_public_origin=_resolve_origin,
+            rate_limit_discovery=_noop_limit,
+            rate_limit_register=_noop_limit,
+            rate_limit_authorize=_noop_limit,
+            rate_limit_token=_noop_limit,
+            resource_path="/mcp/",
+        )
+        ok_routers = create_oauth_routers(ok_wiring)
+        ok_app = FastAPI()
+        ok_app.include_router(ok_routers.public_router)
+        ok_app.include_router(ok_routers.api_router, prefix="/api/v1")
+        ok_app.include_router(ok_routers.admin_router, prefix="/api/v1")
+
+        async with AsyncClient(
+            transport=ASGITransport(app=ok_app), base_url="http://test"
+        ) as client:
+            resp = await client.get("/.well-known/oauth-protected-resource")
+            assert resp.status_code == 200
+            assert resp.json()["resource_name"] == "Original MCP"
+
+            # dependency_overrides[wiring.get_oauth_settings] is honored.
+            overridden_ok = OAuthSettings(
+                supported_scopes=_TEST_SCOPES,
+                frontend_base_url="https://app.example",
+                resource_path="/mcp/",
+                resource_name="Overridden MCP",
+            )
+            ok_app.dependency_overrides[_get_base_settings] = lambda: overridden_ok
+            resp2 = await client.get("/.well-known/oauth-protected-resource")
+            assert resp2.status_code == 200
+            assert resp2.json()["resource_name"] == "Overridden MCP"
+
+            # Overriding to a mismatched resource_path is still caught by the guard.
+            overridden_bad = OAuthSettings(
+                supported_scopes=_TEST_SCOPES,
+                frontend_base_url="https://app.example",
+                resource_path="/other",
+                resource_name="Bad Override MCP",
+            )
+            ok_app.dependency_overrides[_get_base_settings] = lambda: overridden_bad
+            with pytest.raises(
+                RuntimeError,
+                match=re.escape(
+                    "OAuth resource_path mismatch: "
+                    "OAuthWiring.resource_path='/mcp' != "
+                    "OAuthSettings.resource_path='/other'"
+                ),
+            ):
+                await client.get("/.well-known/oauth-protected-resource")
+    finally:
+        await engine.dispose()
+
+
+async def test_async_refresh_atomic_failure_branches_only_revoke_on_rotation(
+    tmp_path: Path,
+) -> None:
+    """Verify every async refresh_access_token rotated_id is None branch."""
+    db_file = tmp_path / "async_refresh_branches.db"
+    mutate_mode: str | None = None
+    target_refresh_hash: str | None = None
+    harness_ref: list[_Harness] = []
+
+    async def _mutating_hook() -> None:
+        if mutate_mode is None or target_refresh_hash is None:
+            return
+        h = harness_ref[0]
+        async with h.session_factory() as other_db:
+            row = await other_db.scalar(
+                select(h.models.token).where(
+                    h.models.token.token_hash == target_refresh_hash
+                )
+            )
+            assert row is not None
+            if mutate_mode == "rotate":
+                row.rotated_at = datetime.now(UTC)
+            elif mutate_mode == "revoke":
+                row.revoked_at = datetime.now(UTC)
+            elif mutate_mode == "expire":
+                row.expires_at = datetime.now(UTC) - timedelta(seconds=5)
+            elif mutate_mode == "delete":
+                await other_db.delete(row)
+            await other_db.commit()
+
+    harness = await _build_harness(
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        lookup_hook=_mutating_hook,
+    )
+    harness_ref.append(harness)
+    human_headers = {"Authorization": "Bearer test-user-member"}
+
+    try:
+        async with harness.client as client:
+            reg = await _register_public_client(client)
+
+            async def _issue_pair(seed: str) -> tuple[str, str]:
+                flow = await _complete_pkce_grant(
+                    client,
+                    human_headers,
+                    client_id=reg["client_id"],
+                    redirect_uri=reg["redirect_uris"][0],
+                    verifier=seed * 64,
+                )
+                return (
+                    str(flow["tokens"]["access_token"]),
+                    str(flow["tokens"]["refresh_token"]),
+                )
+
+            # 1. Confirmed concurrent rotation -> revokes entire grant & active access.
+            at_rot, rt_rot = await _issue_pair("a")
+            mutate_mode = "rotate"
+            target_refresh_hash = hash_secret(rt_rot)
+            resp_rot = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_rot,
+                },
+            )
+            mutate_mode = None
+            assert resp_rot.status_code == 400
+            assert resp_rot.json()["error"] == "invalid_grant"
+            assert "reuse" in resp_rot.json()["error_description"].lower()
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_rot}"})
+            ).status_code == 401
+
+            # 2. Concurrent revocation -> does NOT falsely trigger reuse revocation.
+            at_rev, rt_rev = await _issue_pair("b")
+            mutate_mode = "revoke"
+            target_refresh_hash = hash_secret(rt_rev)
+            resp_rev = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_rev,
+                },
+            )
+            mutate_mode = None
+            assert resp_rev.status_code == 400
+            assert resp_rev.json()["error"] == "invalid_grant"
+            assert resp_rev.json()["error_description"] == (
+                "Refresh token has been revoked"
+            )
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_rev}"})
+            ).status_code == 200
+
+            # 3. Concurrent expiration -> does NOT revoke grant or active access token.
+            at_exp, rt_exp = await _issue_pair("c")
+            mutate_mode = "expire"
+            target_refresh_hash = hash_secret(rt_exp)
+            resp_exp = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_exp,
+                },
+            )
+            mutate_mode = None
+            assert resp_exp.status_code == 400
+            assert resp_exp.json()["error"] == "invalid_grant"
+            assert resp_exp.json()["error_description"] == "Refresh token has expired"
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_exp}"})
+            ).status_code == 200
+
+            # 4. Concurrent deletion -> does NOT revoke grant or active access token.
+            at_del, rt_del = await _issue_pair("d")
+            mutate_mode = "delete"
+            target_refresh_hash = hash_secret(rt_del)
+            resp_del = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_del,
+                },
+            )
+            mutate_mode = None
+            assert resp_del.status_code == 400
+            assert resp_del.json()["error"] == "invalid_grant"
+            assert resp_del.json()["error_description"] == "Invalid refresh token"
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_del}"})
+            ).status_code == 200
+    finally:
+        await harness.engine.dispose()
+
 

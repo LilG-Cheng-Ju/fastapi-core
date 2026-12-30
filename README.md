@@ -10,18 +10,21 @@ Reusable, framework-native FastAPI core library for production APIs and MCP serv
 
 | Subpackage | What it provides |
 |---|---|
-| `fastapi_core.oauth` | Self-contained MCP OAuth 2.1 Authorization Server (RFC 9728, 8414, 7591 DCR, 7636 PKCE `S256` mandatory for public/DCR clients, 8252 §7.3 loopback ports, 8707 `resource`, 9207 `iss`, 9700 §2.1.1 downgrade rejection, 7009 client-scoped revocation) with dynamic SQLAlchemy 2.0 ORM models (sync `Session` + async `AsyncSession`, configurable `user_id_length`) and scoped non-credentialed CORS middleware. |
-| `fastapi_core.security` | Strict SSRF URL/IP validation (`ssrf`), bounded in-memory sliding-window rate limiting with trusted-proxy XFF extraction (`ratelimit`), and pure ASGI edge security headers (including optional `Permissions-Policy` and validated `extra_headers`), `X-Request-ID` correlation, and masked `500` responses (`headers`). |
-| `fastapi_core.resilience` | Event-loop-aware shared `httpx.AsyncClient` (`trust_env=False`), monotonic-clock `CircuitBreaker` with single half-open probe, and `request_with_resilience` bounded retries (`http`). |
-| `fastapi_core.observability` | Request-correlated Cloud Logging JSON / dev logging (`logging`) and timeout-bounded `/healthz` + `/readyz` probe router factory supporting both sync `Session` and async `AsyncSession` (`health`). |
+| `fastapi_core.oauth` | Self-contained MCP OAuth 2.1 Authorization Server (RFC 9728, 8414, 7591 DCR, 7636 PKCE `S256` mandatory for public/DCR clients, 8252 §7.3 loopback ports, 8707 `resource`, 9207 `iss`, 9700 §2.1.1 downgrade rejection, 7009 client-scoped revocation) with dynamic SQLAlchemy 2.0 ORM models (sync `Session` + async `AsyncSession`, configurable `user_id_length`), RFC 9728 `WWW-Authenticate` `build_bearer_challenge` helper, runtime `resource_path` consistency guard, and scoped non-credentialed CORS middleware. |
+| `fastapi_core.security` | Strict SSRF URL/IP validation (`ssrf`), bounded in-memory sliding-window rate limiting with trusted-proxy XFF extraction (`ratelimit`), pure ASGI edge security headers (including optional `Permissions-Policy` and validated `extra_headers`), `X-Request-ID` correlation, and masked `500` responses (`headers`), plus HTTP origin validation and fail-closed public origin resolution (`origin`). |
+| `fastapi_core.resilience` | Thread-safe monotonic-clock `CircuitBreaker` with `reset()`, single half-open probe, and conflict-checked registry (`circuit_breaker`), plus event-loop-aware shared `httpx.AsyncClient` (`trust_env=False`) and `request_with_resilience` supporting exponential backoff, jitter, and bounded `429 Retry-After` (`http`). |
+| `fastapi_core.observability` | Request-correlated Cloud Logging JSON / dev logging with opt-in secret redaction across messages and tracebacks (`logging`) and timeout-bounded `/healthz` + `/readyz` probe router factory supporting both sync `Session` and async `AsyncSession` (`health`). |
+| `fastapi_core.openapi` | Zero-MCP OpenAPI schema pruning (`prune_openapi_schema`, `build_pruned_openapi_schema`, `prune_unreferenced_schemas`) with boundary-aware prefix filters, `operationId` shortening/deduplication (`<= 64` chars), `HTTPBearer` security injection, and cycle-safe `$ref` cleanup (`prune`). |
 
 ## Installation
 
 Install directly from Git with [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "fastapi-core @ git+https://github.com/LilG-Cheng-Ju/fastapi-core.git@v0.2.0"
+uv add "fastapi-core @ git+https://github.com/LilG-Cheng-Ju/fastapi-core.git@v0.3.0"
 ```
+
+Prebuilt wheel (`.whl`) and source distribution (`.tar.gz`) artifacts are also published on [GitHub Releases](https://github.com/LilG-Cheng-Ju/fastapi-core/releases) for every `v*` tag and can be installed directly by artifact URL.
 
 ## Quickstart
 
@@ -131,7 +134,7 @@ app.add_middleware(
 
 ### Sync SQLAlchemy Quickstart
 
-Host applications using synchronous SQLAlchemy 2.0 (`Session` / `sessionmaker`) work out of the box without blocking the asyncio event loop. `OAuthService` offloads sync database work to the worker threadpool under a per-session lock (keeping one `Session` per request), and `create_health_router` runs bounded single-flight sync probes on an isolated engine connection.
+Host applications using synchronous SQLAlchemy 2.0 (`Session` / `sessionmaker`) work out of the box without blocking the asyncio event loop. `OAuthService` offloads sync database work to the worker threadpool under a per-session lock (keeping one `Session` per request), and `create_health_router` runs bounded single-flight sync probes on an isolated engine connection. Because sync `Session` operations are offloaded to worker threads, SQLite requires `connect_args={"check_same_thread": False}` (server-based drivers such as PostgreSQL do not need this flag).
 
 ```python
 from collections.abc import Generator
@@ -155,7 +158,12 @@ from fastapi_core.security.ratelimit import rate_limit_by_ip
 # 1. Bind OAuth tables to a host user table with external provider UIDs (e.g. 128 chars).
 oauth_models = create_oauth_models(Base, user_fk="users.uid", user_id_length=128)
 
-engine = create_engine("sqlite:///./example.db")
+# SQLite requires check_same_thread=False because OAuthService and create_health_router
+# offload sync Session operations to worker threads (not needed for PostgreSQL).
+engine = create_engine(
+    "sqlite:///./example.db",
+    connect_args={"check_same_thread": False},
+)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 
@@ -244,9 +252,83 @@ async def fetch_remote_status(target_url: str) -> dict[str, int]:
     safe_url = await ensure_public_url(target_url, allowed_schemes=frozenset({"https"}))
     # Idempotent methods (GET/HEAD/OPTIONS/PUT/DELETE) retry on 429/502/503/504 and
     # transport/timeout errors; POST/PATCH only retry on pre-send connect/pool errors
-    # unless retry_non_idempotent=True.
-    response = await request_with_resilience("remote-api", "GET", safe_url)
+    # unless retry_non_idempotent=True. Supports exponential backoff, jitter, and
+    # bounded numeric 429 Retry-After headers.
+    response = await request_with_resilience(
+        "remote-api",
+        "GET",
+        safe_url,
+        max_attempts=3,
+        backoff_sec=0.2,
+        backoff_factor=2.0,
+        max_backoff_sec=2.0,
+        jitter_sec=0.1,
+    )
     return {"status_code": response.status_code}
+```
+
+### Secret-Redacted Logging, Origin Helpers, RFC 9728 Challenges & OpenAPI Pruning
+
+```python
+from fastapi import FastAPI, HTTPException, Request
+
+from fastapi_core.oauth import build_bearer_challenge
+from fastapi_core.observability.logging import configure_logging
+from fastapi_core.openapi import build_pruned_openapi_schema, prune_openapi_schema
+from fastapi_core.security.origin import resolve_public_origin, validate_http_origin
+
+# 1. Redact Bearer tokens, ?token= query params, and custom token prefixes across
+# log messages and tracebacks (exc_info) in JSON/dev formats (plus stack_info in dev/filter).
+configure_logging(
+    is_dev=False,
+    redact_secrets=True,
+    token_prefixes=("app_pat_", "app_oat_"),
+)
+
+# 2. Validate configured origins and resolve request origins (with fail-closed option).
+canonical_origin = validate_http_origin(
+    "https://api.example.com/",
+    field_name="PUBLIC_BASE_URL",
+    require_https=True,
+)
+
+
+def unauthorized_mcp_error(request: Request) -> HTTPException:
+    origin = resolve_public_origin(
+        str(request.base_url),
+        request.headers.get("x-forwarded-proto"),
+        public_base_url=canonical_origin,
+        fail_closed=True,
+    )
+    challenge = build_bearer_challenge(
+        origin=origin,
+        resource_path="/mcp",
+        error="invalid_token",
+        error_description="Bearer token is missing or expired",
+    )
+    return HTTPException(
+        status_code=401,
+        detail="Authentication required",
+        headers={"WWW-Authenticate": challenge},
+    )
+
+
+# 3. Export a pruned OpenAPI schema for agent / tool clients (zero MCP SDK dependency).
+def export_agent_openapi(app: FastAPI) -> dict[str, object]:
+    return build_pruned_openapi_schema(
+        title="example-api",
+        version="1.0.0",
+        routes=app.routes,
+        server_url=canonical_origin,
+        include_prefixes=("/api/v1",),
+        exclude_prefixes=("/api/v1/admin",),
+        operation_id_split_token="_api_v1_",
+        bearer_description="Personal access token or OAuth 2.1 access token.",
+    )
+
+
+# Or prune an already-built OpenAPI dict without mutating the original cached schema:
+# slim_schema = prune_openapi_schema(app.openapi(), include_prefixes=("/api/v1",))
 ```
 
 ## Alembic Migration Guide
@@ -299,15 +381,16 @@ alembic upgrade head
 
 ## Security Highlights
 
-- **Fail-closed defaults**: `frontend_base_url=None` yields `503` instead of falling back to localhost; all four `rate_limit_*` dependencies on `OAuthWiring` are required; the shared `httpx.AsyncClient` sets `trust_env=False`.
-- **Token & replay hardening**: SHA-256 hashed secrets/codes/tokens, constant-time PKCE `S256` verification, RFC 9700 §2.1.1 downgrade rejection, authorization code replay and refresh-token reuse revoke the entire grant.
-- **Strict SSRF checks**: Unwraps IPv4-mapped IPv6, explicitly blocks NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`), and enforces `is_global` plus standard exclusions (blocking RFC 6598 CGNAT `100.64.0.0/10`).
-- **Safe HTTP retries**: `request_with_resilience` only retries non-idempotent methods (`POST`/`PATCH`) on pre-send connect/pool errors unless `retry_non_idempotent=True`.
+- **Fail-closed defaults**: `frontend_base_url=None` yields `503` instead of falling back to localhost; all four `rate_limit_*` dependencies on `OAuthWiring` are required; `OAuthWiring.resource_path` vs `OAuthSettings.resource_path` mismatches fail fast with `RuntimeError`; `resolve_public_origin(..., fail_closed=True)` refuses unconfigured host fallback; the shared `httpx.AsyncClient` sets `trust_env=False`.
+- **Token & replay hardening**: SHA-256 hashed secrets/codes/tokens, constant-time PKCE `S256` verification, RFC 9700 §2.1.1 downgrade rejection, authorization code replay and confirmed refresh-token rotation reuse revoke the entire grant (with post-rollback re-read preventing false reuse revocations on concurrent revocation/expiry), and `build_bearer_challenge` rejects CR/LF/NUL control characters with RFC 9110 quoting.
+- **Strict SSRF & origin checks**: `ssrf` unwraps IPv4-mapped IPv6, explicitly blocks NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`), and enforces `is_global` plus standard exclusions (blocking RFC 6598 CGNAT `100.64.0.0/10`); `validate_http_origin` rejects userinfo, query, fragment, control chars, and non-HTTPS origins when `require_https=True`.
+- **Safe HTTP retries**: `request_with_resilience` only retries non-idempotent methods (`POST`/`PATCH`) on pre-send connect/pool errors unless `retry_non_idempotent=True`, validates retry/backoff parameters before touching circuit breaker state, and caps numeric `429 Retry-After` delays via `max_retry_after_sec`.
 - **Spoof-resistant IP extraction**: Joins multiple `X-Forwarded-For` header lines and selects the rightmost `trusted_proxy_hops` entry (`trusted_proxy_hops=0` ignores XFF completely).
+- **Log secret redaction**: Opt-in `redact_secrets` / `SecretRedactionFilter` and formatter-level redaction mask `Bearer` tokens, `?token=`/`&token=` query strings, and custom `token_prefixes` across log messages and `exc_info` tracebacks in both JSON and dev formats (plus `stack_info` in `SecretRedactionFilter` and dev logs).
 - **Masked edge errors & validated custom headers**: Pure ASGI `EdgeSecurityMiddleware` masks unhandled pre-response exceptions as `500` JSON with `X-Request-ID` and security headers (including optional `Permissions-Policy` and RFC 9110-validated `extra_headers`, rejecting managed/framing/hop-by-hop names) intact; `/readyz` enforces bounded timeouts (with single-flight protection for sync `Session` probes) and logs only exception type names.
 - **Scoped non-credentialed OAuth CORS**: `PublicOAuthCorsMiddleware` enables `*` only on configured OAuth/MCP routes and strips `Access-Control-Allow-Credentials`.
 
-See [docs/SPEC.md](docs/SPEC.md#5-known-limitations) for known limitations (in-process rate limiters/circuit breakers and DNS-rebinding TOCTOU).
+See [docs/SPEC.md](docs/SPEC.md#6-known-limitations) for known limitations (in-process rate limiters/circuit breakers and DNS-rebinding TOCTOU).
 
 ## Development & CI Checks
 

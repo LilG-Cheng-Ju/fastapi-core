@@ -1,4 +1,4 @@
-"""Security primitives: SSRF protection, rate limiting, and edge headers."""
+"""Security primitives: SSRF protection, rate limiting, origin helpers, and headers."""
 
 from fastapi_core.security.headers import (
     REQUEST_ID_PATTERN,
@@ -6,6 +6,10 @@ from fastapi_core.security.headers import (
     EdgeSecurityMiddleware,
     apply_security_headers,
     install_edge_middleware,
+)
+from fastapi_core.security.origin import (
+    resolve_public_origin,
+    validate_http_origin,
 )
 from fastapi_core.security.ratelimit import (
     DEFAULT_MAX_TRACKED_KEYS,
@@ -42,4 +46,6 @@ __all__ = [
     "rate_limit_by_ip",
     "rate_limit_by_key",
     "reset_rate_limiters",
+    "resolve_public_origin",
+    "validate_http_origin",
 ]

@@ -74,8 +74,22 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
     api_router = APIRouter(tags=["oauth"])
     admin_router = APIRouter(tags=["admin"])
 
+    wiring_resource_path = _normalize_resource_path(wiring.resource_path)
+
+    async def _get_validated_oauth_settings(
+        oauth_settings: Annotated[OAuthSettings, Depends(wiring.get_oauth_settings)],
+    ) -> OAuthSettings:
+        settings_resource_path = _normalize_resource_path(oauth_settings.resource_path)
+        if settings_resource_path != wiring_resource_path:
+            raise RuntimeError(
+                "OAuth resource_path mismatch: "
+                f"OAuthWiring.resource_path={wiring_resource_path!r} != "
+                f"OAuthSettings.resource_path={settings_resource_path!r}"
+            )
+        return oauth_settings
+
     DbDep = Annotated[DbSession, Depends(wiring.get_db)]
-    SettingsDep = Annotated[OAuthSettings, Depends(wiring.get_oauth_settings)]
+    SettingsDep = Annotated[OAuthSettings, Depends(_get_validated_oauth_settings)]
     ConsentUser = Annotated[OAuthPrincipal, Depends(wiring.require_consent_user)]
     AdminUser = Annotated[OAuthPrincipal, Depends(wiring.require_admin_user)]
 
@@ -103,9 +117,8 @@ def create_oauth_routers(wiring: OAuthWiring) -> OAuthRouters:
         """RFC 9728 Protected Resource Metadata (root discovery path)."""
         return _build_protected_resource_metadata(request, oauth_settings)
 
-    normalized_resource_path = _normalize_resource_path(wiring.resource_path)
-    if normalized_resource_path != "/":
-        resource_metadata_path = _build_resource_metadata_path(normalized_resource_path)
+    if wiring_resource_path != "/":
+        resource_metadata_path = _build_resource_metadata_path(wiring_resource_path)
 
         @public_router.get(
             resource_metadata_path,

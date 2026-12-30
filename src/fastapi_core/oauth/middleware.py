@@ -6,6 +6,16 @@ from fastapi import Response, status
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from fastapi_core.oauth.challenge import (
+    _build_resource_metadata_path as _build_resource_metadata_path,
+)
+from fastapi_core.oauth.challenge import (
+    _build_resource_uri as _build_resource_uri,
+)
+from fastapi_core.oauth.challenge import (
+    _normalize_resource_path as _normalize_resource_path,
+)
+
 _PUBLIC_OAUTH_ALLOW_HEADERS = (
     "Authorization, Content-Type, Accept, MCP-Protocol-Version, "
     "Mcp-Session-Id, X-Request-ID"
@@ -16,27 +26,6 @@ _PUBLIC_OAUTH_ALLOW_HEADERS_SET = frozenset(
 _PUBLIC_OAUTH_EXPOSE_HEADERS = (
     "WWW-Authenticate, Mcp-Session-Id, X-Request-ID, Retry-After"
 )
-
-
-def _normalize_resource_path(resource_path: str) -> str:
-    """Normalize a resource path to a leading-slash form without trailing slashes."""
-    stripped = resource_path.strip("/")
-    return f"/{stripped}" if stripped else "/"
-
-
-def _build_resource_uri(origin: str, resource_path: str) -> str:
-    """Join an origin and normalized resource path without double/trailing slashes."""
-    base = origin.rstrip("/")
-    normalized = _normalize_resource_path(resource_path)
-    return base if normalized == "/" else f"{base}{normalized}"
-
-
-def _build_resource_metadata_path(resource_path: str) -> str:
-    """Return the RFC 9728 protected-resource metadata path for a resource path."""
-    normalized = _normalize_resource_path(resource_path)
-    if normalized == "/":
-        return "/.well-known/oauth-protected-resource"
-    return f"/.well-known/oauth-protected-resource{normalized}"
 
 
 def build_public_oauth_cors_paths(resource_path: str = "/mcp") -> dict[str, str]:

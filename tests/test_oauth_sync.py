@@ -1254,3 +1254,164 @@ def test_sync_governance_helpers_are_transactional_and_rollback_safe() -> None:
     finally:
         harness.engine.dispose()
 
+
+async def test_sync_refresh_atomic_failure_branches_only_revoke_on_rotation(
+    tmp_path: Path,
+) -> None:
+    """Verify each sync refresh_access_token rotated_id is None branch accurately."""
+    db_file = tmp_path / "sync_refresh_branches.db"
+    mutate_mode: str | None = None
+    target_refresh_hash: str | None = None
+    harness_ref: list[_SyncHarness] = []
+
+    def _mutating_lookup(db: Session, user_id: str) -> OAuthPrincipal | None:
+        if mutate_mode is not None and target_refresh_hash is not None:
+            h = harness_ref[0]
+            with h.session_factory() as other_db:
+                row = other_db.scalar(
+                    select(h.models.token).where(
+                        h.models.token.token_hash == target_refresh_hash
+                    )
+                )
+                assert row is not None
+                if mutate_mode == "rotate":
+                    row.rotated_at = datetime.now(UTC)
+                elif mutate_mode == "revoke":
+                    row.revoked_at = datetime.now(UTC)
+                elif mutate_mode == "expire":
+                    row.expires_at = datetime.now(UTC) - timedelta(seconds=5)
+                elif mutate_mode == "delete":
+                    other_db.delete(row)
+                other_db.commit()
+        user = db.get(_SyncUser, user_id)
+        if user is None:
+            return None
+        return OAuthPrincipal(
+            user_id=user.uid,
+            is_active=user.is_active,
+            is_member=user.is_member,
+            is_admin=user.is_admin,
+        )
+
+    harness = _build_sync_harness(
+        db_path=db_file,
+        lookup_principal=_mutating_lookup,
+    )
+    harness_ref.append(harness)
+    member_headers = {"Authorization": f"Bearer test-{_LONG_MEMBER_UID}"}
+
+    from fastapi_core.oauth import hash_secret
+
+    try:
+        async with harness.client as client:
+            reg = await _register_public_client(client)
+
+            async def _issue_pair(seed: str) -> tuple[str, str]:
+                verifier = seed * 64
+                code, _ = await _issue_pkce_code(
+                    client,
+                    member_headers,
+                    client_id=reg["client_id"],
+                    redirect_uri=reg["redirect_uris"][0],
+                    verifier=verifier,
+                )
+                resp = await client.post(
+                    "/oauth/token",
+                    data={
+                        "grant_type": "authorization_code",
+                        "client_id": reg["client_id"],
+                        "code": code,
+                        "redirect_uri": reg["redirect_uris"][0],
+                        "code_verifier": verifier,
+                        "resource": "http://test/mcp",
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                data = resp.json()
+                return str(data["access_token"]), str(data["refresh_token"])
+
+            # 1. Confirmed concurrent rotation -> revokes entire grant & active access.
+            at_rot, rt_rot = await _issue_pair("a")
+            mutate_mode = "rotate"
+            target_refresh_hash = hash_secret(rt_rot)
+            resp_rot = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_rot,
+                },
+            )
+            mutate_mode = None
+            assert resp_rot.status_code == 400
+            assert resp_rot.json()["error"] == "invalid_grant"
+            assert "reuse" in resp_rot.json()["error_description"].lower()
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_rot}"})
+            ).status_code == 401
+
+            # 2. Concurrent revocation of refresh token -> does NOT trigger reuse revoke
+            at_rev, rt_rev = await _issue_pair("b")
+            mutate_mode = "revoke"
+            target_refresh_hash = hash_secret(rt_rev)
+            resp_rev = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_rev,
+                },
+            )
+            mutate_mode = None
+            assert resp_rev.status_code == 400
+            assert resp_rev.json()["error"] == "invalid_grant"
+            assert resp_rev.json()["error_description"] == (
+                "Refresh token has been revoked"
+            )
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_rev}"})
+            ).status_code == 200
+
+            # 3. Concurrent expiration -> does NOT revoke grant or active access token.
+            at_exp, rt_exp = await _issue_pair("c")
+            mutate_mode = "expire"
+            target_refresh_hash = hash_secret(rt_exp)
+            resp_exp = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_exp,
+                },
+            )
+            mutate_mode = None
+            assert resp_exp.status_code == 400
+            assert resp_exp.json()["error"] == "invalid_grant"
+            assert resp_exp.json()["error_description"] == "Refresh token has expired"
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_exp}"})
+            ).status_code == 200
+
+            # 4. Concurrent deletion -> does NOT revoke grant or active access token.
+            at_del, rt_del = await _issue_pair("d")
+            mutate_mode = "delete"
+            target_refresh_hash = hash_secret(rt_del)
+            resp_del = await client.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": reg["client_id"],
+                    "refresh_token": rt_del,
+                },
+            )
+            mutate_mode = None
+            assert resp_del.status_code == 400
+            assert resp_del.json()["error"] == "invalid_grant"
+            assert resp_del.json()["error_description"] == "Invalid refresh token"
+            assert (
+                await client.post("/mcp", headers={"Authorization": f"Bearer {at_del}"})
+            ).status_code == 200
+    finally:
+        harness.engine.dispose()
+
+

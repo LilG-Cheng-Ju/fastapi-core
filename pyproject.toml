@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastapi-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reusable security, resilience, observability, and OAuth primitives for FastAPI services."
 readme = "README.md"
 requires-python = ">=3.11"
